@@ -9,6 +9,7 @@ import { decodeBase64, decrypt, encodeBase64, encrypt } from '../encryption';
 import { backoff, delayUnrefAbortable } from '@/utils/time';
 import { LruSet } from '@/utils/collections/lru';
 import { readNonBlankOpaqueIdentifier } from '@/utils/opaqueIdentifiers';
+import { readTranscriptSidechainId } from '@/session/shared/readTranscriptSidechainId';
 import { createSerializedWorkQueueDiagnostics, type SerializedWorkDiagnosticContext } from '@/utils/serializedWorkQueueDiagnostics';
 import {
     isConditionalPendingSteerClaim,
@@ -29,6 +30,7 @@ import {
     buildClaudeJsonlMessageKey,
     extractClaudeJsonlMessageKeyFromLocalId,
     extractClaudeJsonlMessageKeyFromSessionContent,
+    type ClaudeJsonlMessageIdentity,
     type CommittedClaudeJsonlMessageBaseline,
 } from '@/backends/claude/utils/claudeJsonlMessageKey';
 import { randomUUID } from 'node:crypto';
@@ -42,6 +44,7 @@ import {
     applyAgentStateRequestSettlement,
     buildAgentStateRequestSettlement,
 } from './agentStateRequestSettlement';
+import { retireCompletedRequestHistory } from '@/agent/permissions/agentStateRequestStore';
 import { AsyncLock } from '@/utils/lock';
 import { RpcHandlerManager } from '../rpc/RpcHandlerManager';
 import { registerSessionHandlers } from '@/rpc/handlers/registerSessionHandlers';
@@ -193,6 +196,7 @@ import type {
     SessionTurnsProjectionV1,
 } from '@happier-dev/protocol';
 import { calculateCost } from '@/utils/pricing';
+import { buildPendingSessionUserMessageBody } from '@/session/services/buildPendingSessionUserMessageBody';
 import { buildAcpAgentMessageEnvelope, shouldTraceAcpMessageType } from './acpMessageEnvelope';
 import { normalizeAcpSessionMessageBody, normalizeCodexSessionMessageBody } from './sessionOutboundMessageNormalization';
 import {
@@ -418,7 +422,8 @@ function isSessionProviderInputRejectedBeforeEffectReason(
 export type SessionProviderInputOutcome =
     | (SessionProviderInputOutcomeIdentity & Readonly<{
         kind: 'accepted';
-        delivery?: Readonly<{ kind: 'primary_turn' | 'command' }>;
+        /** Terminal handoff confirms invocation and leaves the provider to publish its own turns. */
+        delivery?: Readonly<{ kind: 'primary_turn' | 'command' | 'terminal_handoff' }>;
         providerRequestId?: string;
         providerTurnId?: string;
         /** Model captured for this new provider prompt before dispatch. Omitted for in-flight steer. */
@@ -644,12 +649,13 @@ export class ApiSessionClient extends EventEmitter {
     //   fresh direct prompt id. The result, including a blocking result, is replayed exactly once.
     private readonly pendingMaterializedLocalIds = new Set<string>();
     private readonly committedLocalIdsAwaitingEcho = new Set<string>();
+    private readonly pendingClaudeJsonlConsumedKeysByLocalId = new Map<string, string>();
     private readonly pendingQueueMaterializedLocalIds = new Set<string>();
     private readonly canonicalPendingDeliveryByLocalId = new Map<string, Readonly<{
         state: PendingMaterializationDeliveryState;
         requestedAction?: PendingRequestedActionV1;
         providerAction?: import('@happier-dev/protocol').PendingProviderAction;
-        acceptedDeliveryKind?: 'primary_turn' | 'command';
+        acceptedDeliveryKind?: NonNullable<Extract<SessionProviderInputOutcome, { kind: 'accepted' }>['delivery']>['kind'];
         turnPublication?: {
             turnId: string | null;
             published: boolean;
@@ -671,7 +677,7 @@ export class ApiSessionClient extends EventEmitter {
     private readonly providerInputUncertainLocalIds = new Set<string>();
     private readonly acceptedCanonicalPendingDeliveryResolutionWrites = new Set<Promise<void>>();
     private readonly acceptedCanonicalPendingDeliveryResolutionLocalIdsInFlight = new Set<string>();
-    private readonly acceptedCanonicalPendingDeliveryOperationAbortController = new AbortController();
+    private readonly runtimeTerminationAbortController = new AbortController();
     private readonly committedLocalIdCleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private readonly agentQueueEchoSuppressedLocalIdCleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private readonly agentQueueDeliveredLocalIdCleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -690,6 +696,8 @@ export class ApiSessionClient extends EventEmitter {
     private thinkingLatchTerminalSinceMs: number | null = null;
     private reportedStuckThinkingSelfHeal = false;
     private localActiveTurnStartedAtMs: number | null = null;
+    /** Decisions settled before this (the latest turn's end, else this runner's start) are history. */
+    private completedRequestHistoryCutoffMs = Date.now();
     private lastLocalActiveTurnProgressAtMs: number | null = null;
     private runtimeActivityProjection: RuntimeActivityProjectionForPendingDrain = {};
     private lastTurnStatusRefreshPendingVersion: number | null = null;
@@ -1744,7 +1752,7 @@ export class ApiSessionClient extends EventEmitter {
             producerGeneration,
             sessionConnectionEpoch: this.sessionConnectionEpoch,
             socket: this.socket,
-            abortSignal: this.acceptedCanonicalPendingDeliveryOperationAbortController.signal,
+            abortSignal: this.runtimeTerminationAbortController.signal,
         };
         return this.isAcceptedCanonicalPendingDeliveryOperationCurrent(authority) ? authority : null;
     }
@@ -1758,6 +1766,7 @@ export class ApiSessionClient extends EventEmitter {
         try {
             const claim = this.canonicalPendingDeliveryByLocalId.get(localId);
             if (!claim) return;
+            const terminalHandoff = claim.acceptedDeliveryKind === 'terminal_handoff';
             if (claim.acceptedDeliveryKind === 'primary_turn') {
                 const publication = this.ensureCanonicalPendingTurnPublication(localId);
                 if (!publication) return;
@@ -1787,6 +1796,7 @@ export class ApiSessionClient extends EventEmitter {
                     socket: authority.socket,
                     sessionId: this.sessionId,
                     localId,
+                    ...(terminalHandoff ? { delivery: 'terminal_handoff' } : {}),
                 });
                 if (!this.isAcceptedCanonicalPendingDeliveryOperationCurrent(authority)) return;
                 if (!this.canonicalPendingDeliveryByLocalId.has(localId)) continue;
@@ -1800,7 +1810,7 @@ export class ApiSessionClient extends EventEmitter {
                 const hasExactCommittedReplay = result.didResolve === false
                     && result.message?.localId === localId
                     && typeof result.message.seq === 'number';
-                if (result.didResolve !== true && !hasExactCommittedReplay) {
+                if (!terminalHandoff && result.didResolve !== true && !hasExactCommittedReplay) {
                     // A live no-op cannot prove that this exact accepted row committed. Keep its
                     // claim visible for reconciliation; unrelated wakes must not become retry authority.
                     logger.infoFile('[pendingQueue] accepted provider delivery remains unresolved', {
@@ -1819,7 +1829,7 @@ export class ApiSessionClient extends EventEmitter {
                 const resolvedSeq = typeof result.message?.seq === 'number' ? result.message.seq : null;
                 this.acceptedProviderInputLocalIds.add(localId);
                 this.clearCanonicalPendingDeliveryLocalState(localId);
-                this.recordCommittedUserMessageSeq(localId, resolvedSeq);
+                if (!terminalHandoff) this.recordCommittedUserMessageSeq(localId, resolvedSeq);
                 return;
             } catch (error) {
                 const serializedError = serializeAcceptedPendingSettlementErrorForLog(error);
@@ -2117,7 +2127,10 @@ export class ApiSessionClient extends EventEmitter {
     }
 
     private hasMaterializationBlockingCanonicalPendingDelivery(): boolean {
-        for (const localId of this.canonicalPendingDeliveryByLocalId.keys()) {
+        for (const [localId, claim] of this.canonicalPendingDeliveryByLocalId) {
+            // A steer is queued by the provider itself until its next input boundary. The server
+            // claim rule decides whether a further steer may follow it or the claim is rejoined.
+            if (claim.providerAction === 'steer') continue;
             if (
                 this.providerInputTerminalOutcomeByLocalId.get(localId) === 'accepted'
                 || !this.serverBlockedCanonicalPendingDeliveryLocalIds.has(localId)
@@ -2244,6 +2257,7 @@ export class ApiSessionClient extends EventEmitter {
             this.applyLatestTurnStatusProjection(mapped, observedAtMs);
         }
         if (!isTerminalTurnLifecycleEvent(event) || this.closed) return;
+        this.completedRequestHistoryCutoffMs = observedAtMs;
         this.localActiveTurnStartedAtMs = null;
         this.lastLocalActiveTurnProgressAtMs = null;
         logger.debug('[pendingQueue] turn-end drain trigger', {
@@ -2673,6 +2687,7 @@ export class ApiSessionClient extends EventEmitter {
 
     private markCommittedLocalIdAwaitingEcho(localId: string): void {
         this.pendingMaterializedLocalIds.delete(localId);
+        this.pendingClaudeJsonlConsumedKeysByLocalId.delete(localId);
         this.committedLocalIdsAwaitingEcho.add(localId);
         const existingTimer = this.committedLocalIdCleanupTimers.get(localId) ?? null;
         if (existingTimer) {
@@ -4054,43 +4069,33 @@ export class ApiSessionClient extends EventEmitter {
         };
     }
 
-    private buildPendingQueueUserTextMessageBody(params: {
-        text: string;
-        localId: string;
-        meta: Record<string, unknown>;
-        requestedAction: PendingRequestedActionV1;
-    }): Parameters<typeof enqueuePendingQueueV2MessageViaHttp>[0]['body'] {
-        const content = this.buildUserTextMessageContent(params.text, params.meta);
-        const payload = this.buildOutboundSessionMessagePayload(content);
-        if (typeof payload === 'string') {
-            return {
-                localId: params.localId,
-                ciphertext: payload,
-                messageRole: 'user',
-                requestedAction: params.requestedAction,
-            };
-        }
-        return {
-            localId: params.localId,
-            content: payload,
-            messageRole: 'user',
-            requestedAction: params.requestedAction,
-        };
-    }
-
     private async enqueueProviderAcceptedUserPrompt(params: {
         text: string;
         localId: string;
         meta: Record<string, unknown>;
         requestedAction: PendingRequestedActionV1;
+        firstInputSignal?: AbortSignal;
     }): Promise<void> {
-        const body = this.buildPendingQueueUserTextMessageBody(params);
-        await this.persistPendingQueueUserMessageBody(body);
+        const body = buildPendingSessionUserMessageBody({
+            mode: this.sessionEncryptionMode,
+            ctx: { encryptionKey: this.encryptionKey, encryptionVariant: this.encryptionVariant },
+            localId: params.localId,
+            record: this.buildUserTextMessageContent(params.text, params.meta),
+            requestedAction: params.requestedAction,
+            idempotent: params.firstInputSignal !== undefined,
+        });
+        const admission = await this.persistPendingQueueUserMessageBody(body, params.firstInputSignal);
+        params.firstInputSignal?.throwIfAborted();
+        if (params.firstInputSignal && admission?.terminal) return;
+        if (params.firstInputSignal && admission?.didWrite === null) {
+            logger.infoFile('[pendingQueue] first input accepted with a legacy response without write confirmation');
+        }
 
         // This RPC means "send now", but provider-acceptance sessions must still commit
         // through the pending claim/accept path. The direct materialize attempt keeps the
         // existing immediacy while leaving the row durable if the runtime cannot accept it yet.
         if (!await this.reconcileCanonicalPendingDeliveriesBeforeMaterialization()) return;
+        params.firstInputSignal?.throwIfAborted();
         const materialization = await this.runMaterializeNextPendingMessageInner();
         if (materialization.result.type === 'retryable_transport') {
             // The durable row is now present, but startup/reconnect may have raced the
@@ -4103,11 +4108,13 @@ export class ApiSessionClient extends EventEmitter {
 
     private async persistPendingQueueUserMessageBody(
         body: Parameters<typeof enqueuePendingQueueV2MessageViaHttp>[0]['body'],
+        firstInputSignal?: AbortSignal,
     ): Promise<Awaited<ReturnType<typeof enqueuePendingQueueV2MessageViaHttp>>> {
         const request = () => enqueuePendingQueueV2MessageViaHttp({
             token: this.token,
             sessionId: this.sessionId,
             body,
+            ...(firstInputSignal ? { firstInput: { signal: firstInputSignal } } : {}),
         });
         const supervisor = this.sessionConnectionSupervisor;
         return supervisor
@@ -4275,10 +4282,11 @@ export class ApiSessionClient extends EventEmitter {
         }));
     }
 
-    recordClaudeJsonlMessageConsumed(body: RawJSONLines, meta?: Record<string, unknown>): void {
-        const key = buildClaudeJsonlMessageKey(body);
+    recordClaudeJsonlMessageConsumed(identity: ClaudeJsonlMessageIdentity, meta?: Record<string, unknown>): void {
+        const key = buildClaudeJsonlMessageKey(identity);
         if (!key) return;
-        const sidechainId = readNonBlankOpaqueIdentifier((body as Record<string, unknown>).sidechainId);
+        const localId = buildClaudeJsonlLocalIdFromMessageKey(key);
+        const sidechainId = readNonBlankOpaqueIdentifier(identity.sidechainId);
         const content = {
             role: 'agent',
             content: {
@@ -4297,9 +4305,11 @@ export class ApiSessionClient extends EventEmitter {
             },
         };
 
+        // A mode switch can scan the native transcript before the relay receives this marker.
+        this.pendingClaudeJsonlConsumedKeysByLocalId.set(localId, key);
         this.commitSessionMessageBestEffort({
             message: this.buildOutboundSessionMessagePayload(content),
-            localId: buildClaudeJsonlLocalIdFromMessageKey(key),
+            localId,
             sidechainId,
             messageRole: 'event',
             logErrorMessage: '[SOCKET] Failed to commit Claude JSONL consumed marker (non-fatal)',
@@ -4786,6 +4796,7 @@ export class ApiSessionClient extends EventEmitter {
         meta?: Record<string, unknown>;
         requestedAction?: PendingRequestedActionV1;
         inputOrigin?: 'explicit_user' | 'session_generated';
+        firstInput?: Readonly<{ signal?: AbortSignal }>;
     }>): Promise<Readonly<{
         providerAcceptancePending?: boolean;
         recoveryBlocked?: Exclude<ExplicitUserRecoveryDecision, Readonly<{ status: 'ready' }>>;
@@ -4796,6 +4807,12 @@ export class ApiSessionClient extends EventEmitter {
             throw new Error('Pending localId must not be blank');
         }
         const localId = readPendingLocalId(params.localId) ?? randomUUID();
+        const firstInputSignal = params.firstInput
+            ? (params.firstInput.signal
+                ? AbortSignal.any([this.runtimeTerminationAbortController.signal, params.firstInput.signal])
+                : this.runtimeTerminationAbortController.signal)
+            : undefined;
+        firstInputSignal?.throwIfAborted();
 
         const rawMeta: Record<string, unknown> = params.meta && typeof params.meta === 'object' ? { ...params.meta } : {};
         const normalizedPayload = normalizeAgentPromptPayload({ text, meta: rawMeta });
@@ -4822,6 +4839,7 @@ export class ApiSessionClient extends EventEmitter {
             localId,
             meta,
             requestedAction: params.requestedAction ?? { v: 1, kind: 'enqueue' },
+            ...(firstInputSignal ? { firstInputSignal } : {}),
         });
         if (providerAcceptancePending) {
             return { providerAcceptancePending: true };
@@ -5018,10 +5036,8 @@ export class ApiSessionClient extends EventEmitter {
                     const payload = decoded as Record<string, unknown>;
                     const meta = payload.meta && typeof payload.meta === 'object' && !Array.isArray(payload.meta)
                         ? payload.meta as Record<string, unknown> : null;
-                    // Released imported user rows can carry sidechain identity only in metadata.
-                    // Read both forms rather than assuming the relay materialized the column.
-                    if (opts ? (row.sidechainId ?? meta?.sidechainId) !== opts.sidechainId
-                        : row.sidechainId || meta?.sidechainId) continue;
+                    const sidechainId = readTranscriptSidechainId(row.sidechainId, decoded);
+                    if (opts ? sidechainId !== opts.sidechainId : sidechainId !== null) continue;
                     rows.push({ localId: readNonBlankOpaqueIdentifier(row.localId), role: item.role === 'user' ? 'user' : 'agent',
                         ...(item.provider ? { provider: item.provider } : {}), meta });
                 }
@@ -5045,7 +5061,7 @@ export class ApiSessionClient extends EventEmitter {
             ? Math.trunc(opts.take)
             : 5_000;
         const request = async (): Promise<CommittedClaudeJsonlMessageBaseline> => {
-            const keys = new Set<string>();
+            const keys = new Set(this.pendingClaudeJsonlConsumedKeysByLocalId.values());
             let remaining = take;
             let beforeSeq: number | undefined;
             let complete = true;
@@ -5075,8 +5091,9 @@ export class ApiSessionClient extends EventEmitter {
                     const keyFromLocalId = typeof row.localId === 'string'
                         ? extractClaudeJsonlMessageKeyFromLocalId(row.localId)
                         : null;
-                    if (keyFromLocalId) {
+                    if (typeof row.localId === 'string' && keyFromLocalId) {
                         keys.add(keyFromLocalId);
+                        this.pendingClaudeJsonlConsumedKeysByLocalId.delete(row.localId);
                         continue;
                     }
                     const parsedContent = SessionMessageContentSchema.safeParse(row.content);
@@ -5786,7 +5803,10 @@ export class ApiSessionClient extends EventEmitter {
             let handlerInvoked = false;
             const capture = (state: AgentState) => {
                 handlerInvoked = true;
-                const updated = handler(state);
+                const updated = retireCompletedRequestHistory(handler(state), {
+                    settledBeforeMs: this.completedRequestHistoryCutoffMs,
+                    published: state,
+                });
                 if (options?.retainPermissionCompletionsOnFailure) {
                     captured = buildAgentStateRequestSettlement(state, updated, { automaticHistory: true });
                 }
@@ -6025,7 +6045,7 @@ export class ApiSessionClient extends EventEmitter {
         this.executionRunPermissionHandler = null;
         this.pendingInputReadinessAbortController?.abort();
         this.pendingInputReadinessAbortController = null;
-        this.acceptedCanonicalPendingDeliveryOperationAbortController.abort();
+        this.runtimeTerminationAbortController.abort();
         // Disposing only stops future retry timers; it never cancels a commit already in flight,
         // which the drain below still settles.
         this.sessionMessageCommitRetry.dispose();
@@ -6054,6 +6074,7 @@ export class ApiSessionClient extends EventEmitter {
         this.metadataWaitAbortController.abort();
         this.pendingMaterializedLocalIds.clear();
         this.committedLocalIdsAwaitingEcho.clear();
+        this.pendingClaudeJsonlConsumedKeysByLocalId.clear();
         this.pendingQueueMaterializedLocalIds.clear();
         this.canonicalPendingDeliveryByLocalId.clear();
         this.serverBlockedCanonicalPendingDeliveryLocalIds.clear();
@@ -6099,7 +6120,7 @@ export class ApiSessionClient extends EventEmitter {
         if (this.runtimeTerminationStarted) return;
         this.runtimeTerminationStarted = true;
         this.providerInputOutcomeProducerGeneration += 1;
-        this.acceptedCanonicalPendingDeliveryOperationAbortController.abort();
+        this.runtimeTerminationAbortController.abort();
         this.startExecutionRunDisposal();
     }
 

@@ -28,6 +28,7 @@ import {
 import { isAutomationLinkedToSession } from '../domains/automations/automationSessionLink';
 import type { LocalSettings } from '../domains/settings/localSettings';
 import type { AgentTextMessage, Message } from '../domains/messages/messageTypes';
+import { findLatestUserTextMessage, isFollowedByUserTextMessage } from '../domains/messages/latestUserTextMessage';
 import type { Settings } from '../domains/settings/settings';
 import { settingsDefaults } from '../domains/settings/settings';
 import type { SessionListViewItem } from '../domains/session/listing/sessionListViewData';
@@ -62,7 +63,6 @@ import type { StorageState } from './types';
 import { createFriendRequestCountSelector } from './friendRequestCount';
 
 import { getStorage } from '../domains/state/storageStore';
-import type { KnownEntitlements } from '../domains/state/storageStore';
 import type { ForkedTranscriptSnapshot } from '../domains/sessionFork/forkedTranscriptSnapshot';
 import { getForkedTranscriptSnapshotCached } from '../domains/sessionFork/forkedTranscriptSnapshot';
 import type { SessionForkSupportSource } from '../domains/sessionFork/forkUiSupport';
@@ -822,6 +822,28 @@ export function useSessionMessagesReducerState(sessionId: string) {
   return useSessionMessagesReducerSnapshot(sessionId).reducerState;
 }
 
+function selectSessionLatestUserTextMessage(state: StorageState, sessionId: string): Message | null {
+  const session = state.sessionMessages[sessionId];
+  return session ? findLatestUserTextMessage(session.messageIdsOldestFirst, session.messagesById) : null;
+}
+
+/** Id of the session's newest committed user message; `null` when disabled or none exists. */
+export function useSessionLatestUserTextMessageId(sessionId: string, enabled: boolean): string | null {
+  return getStorage()((state) => (
+    enabled ? selectSessionLatestUserTextMessage(state, sessionId)?.id ?? null : null
+  ));
+}
+
+/**
+ * Whether the user has sent a message after `message`. Selects a boolean so only the row whose answer
+ * flips re-renders when a new user message commits.
+ */
+export function useIsFollowedByUserTextMessage(sessionId: string, message: Message, enabled: boolean): boolean {
+  return getStorage()((state) => (
+    enabled && isFollowedByUserTextMessage(message, selectSessionLatestUserTextMessage(state, sessionId))
+  ));
+}
+
 export function useSessionLatestThinkingMessageId(sessionId: string): string | null {
   return getStorage()(
     useShallow((state) => {
@@ -1470,6 +1492,7 @@ export function buildSessionListShellViewItemSignature(item: SessionListViewItem
     item.session.meaningfulActivityAt ?? '',
     item.session.active === true ? '1' : '0',
     item.session.archivedAt ?? '',
+    item.session.cloudCopyLeftAt ?? '',
     item.session.keepVisibleWhenInactive === true ? '1' : '0',
     item.session.archiving === true ? '1' : '0',
     item.session.pendingCount ?? '',
@@ -2225,10 +2248,6 @@ export function useArtifactsCount(): number {
       return Object.values(state.artifacts).filter((a) => !a.draft).length;
     })
   );
-}
-
-export function useEntitlement(id: KnownEntitlements): boolean {
-  return getStorage()(useShallow((state) => state.purchases.entitlements[id] ?? false));
 }
 
 export function useRealtimeStatus(): 'disconnected' | 'connecting' | 'connected' | 'error' {

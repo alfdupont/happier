@@ -26,16 +26,20 @@ const HIDDEN_TRUST_ACCEPT_FOCUSED = HIDDEN_TRUST_REJECT_FOCUSED
   .replace('❯ No, exit', '  No, exit')
   .replace('  Yes, I trust this folder', '❯ Yes, I trust this folder');
 
-const HIDDEN_UNKNOWN_FIRST_FOCUSED = [
-  'Allow external CLAUDE.md file imports?',
+const EXTERNAL_IMPORTS_FIRST_FOCUSED = [
+  '────────────────────────────────────────────────────────────────────────────────',
+  '  Allow external CLAUDE.md file imports?',
   '',
-  '❯ No, disable external imports',
-  '  Yes, allow external imports',
+  '  External imports:',
+  '    /tmp/happier-claude-dialog-probe/import.md',
   '',
-  'Enter to confirm · Esc to cancel',
+  '  ❯ No, disable external imports',
+  '    Yes, allow external imports',
+  '',
+  '  Enter to confirm · Esc to disable',
 ].join('\n');
 
-const HIDDEN_UNKNOWN_SECOND_FOCUSED = HIDDEN_UNKNOWN_FIRST_FOCUSED
+const EXTERNAL_IMPORTS_SECOND_FOCUSED = EXTERNAL_IMPORTS_FIRST_FOCUSED
   .replace('❯ No, disable external imports', '  No, disable external imports')
   .replace('  Yes, allow external imports', '❯ Yes, allow external imports');
 
@@ -264,11 +268,47 @@ describe('answerClaudeUnifiedRegisteredDialog', () => {
     expect(port.sentKeys).toEqual(['ArrowDown']);
   });
 
-  it('uses the same verified navigation for a future hidden-index dialog parsed generically', async () => {
-    const dialog = resolveClaudeUnifiedVisibleDialog(parseClaudeScreenState(HIDDEN_UNKNOWN_FIRST_FOCUSED));
+  it('verifies focus on the last option of a cropped hidden-index trust chooser', async () => {
+    const initial = '❯ No, exit\n  Yes, I trust this folder';
+    const focused = '  No, exit\n❯ Yes, I trust this folder';
+    const port = createFakeControlPort({ captures: [initial, focused, IDLE] });
+
+    await expect(answerClaudeUnifiedRegisteredDialog({
+      port,
+      dialogId: 'trust_folder',
+      choice: 'trust_once',
+      settleMs: 0,
+      wait: async () => undefined,
+    })).resolves.toEqual({ status: 'answered' });
+
+    expect(port.sentLiteral).toEqual([]);
+    expect(port.sentKeys).toEqual(['ArrowDown', 'Enter']);
+  });
+
+  it('writes no keys if a trust chooser becomes incomplete before answering', async () => {
+    const dialog = trustDialog(HIDDEN_TRUST_REJECT_FOCUSED);
+    const port = createFakeControlPort({
+      captures: [HIDDEN_TRUST_REJECT_FOCUSED.replace('  Yes, I trust this folder\n', '')],
+    });
+
+    await expect(answerClaudeUnifiedRegisteredDialog({
+      port,
+      dialogId: 'trust_folder',
+      expectedIdentity: getClaudeUnifiedDialogIdentity(dialog),
+      choice: 'trust_once',
+      settleMs: 0,
+      wait: async () => undefined,
+    })).resolves.toMatchObject({ status: 'dialog_changed' });
+
+    expect(port.sentLiteral).toEqual([]);
+    expect(port.sentKeys).toEqual([]);
+  });
+
+  it('confirms the external imports choice after moving focus to it', async () => {
+    const dialog = resolveClaudeUnifiedVisibleDialog(parseClaudeScreenState(EXTERNAL_IMPORTS_FIRST_FOCUSED));
     expect(dialog?.dialogId).toBe('unrecognized_confirmation');
     const port = createFakeControlPort({
-      captures: [HIDDEN_UNKNOWN_FIRST_FOCUSED, HIDDEN_UNKNOWN_SECOND_FOCUSED, IDLE],
+      captures: [EXTERNAL_IMPORTS_FIRST_FOCUSED, EXTERNAL_IMPORTS_SECOND_FOCUSED, IDLE],
     });
 
     await expect(answerClaudeUnifiedRegisteredDialog({

@@ -5,6 +5,7 @@ import { reconcileAcpCatalogRows } from '@/agent/acp/reconcileAcpCatalogRows';
 import { logger } from '@/ui/logger';
 import type { AgentBackend, AgentMessage, McpServerConfig } from '@/agent';
 import type { AgentPromptPayload } from '@/agent/core/AgentPromptPayload';
+import type { AgentCancelOptions } from '@/agent/core/AgentBackend';
 import type { InFlightSteerPromptOptions } from '@/agent/runtime/permission/bindPermissionModeQueue';
 import type { CatalogAgentId } from '@/backends/types';
 import {
@@ -12,6 +13,7 @@ import {
   type AcpBackend,
   type AcpPermissionHandler,
   type AcpPromptSubmissionEvidence,
+  type AcpPromptSubmissionOptions,
   type SessionConfigOption,
 } from '@/agent/acp/AcpBackend';
 import type { AcpTurnOutcome } from '@/agent/acp/backend/turn/_types';
@@ -27,6 +29,7 @@ import {
   type ModelOutputReconciliationState,
 } from '@/agent/core/reconcileModelOutput';
 import { createAcpAgentMessageForwarder } from '@/agent/acp/bridge/createAcpAgentMessageForwarder';
+import type { AcpSendFn } from '@/agent/acp/bridge/acpSessionForwarding';
 import { isThinkingToolName } from '@/agent/acp/bridge/thinkingToolCall';
 import { recordToolTraceEvent } from '@/agent/tools/trace/toolTrace';
 import { normalizeAvailableCommands, publishSlashCommandsToMetadata } from '@/agent/acp/commands/publishSlashCommands';
@@ -38,7 +41,13 @@ import { extractAcpMediaContentBlocks } from '@/agent/acp/media/extractAcpMediaC
 import type { AcpRuntimeSessionClient } from '@/agent/acp/sessionClient';
 import type { ACPMessageData } from '@/api/session/sessionMessageTypes';
 import type { AgentState, Metadata } from '@/api/types';
-import { getAgentModelConfig, getAgentSessionModeDescriptor, readNewestSessionModelsMetadataStateV1, type AgentId } from '@happier-dev/agents';
+import {
+  computeNextMetadataStringOverrideV1,
+  getAgentModelConfig,
+  getAgentSessionModeDescriptor,
+  SESSION_MODE_OVERRIDE_KEY,
+  type AgentId,
+} from '@happier-dev/agents';
 import { updateAgentStateBestEffort, updateMetadataBestEffort } from '@/api/session/sessionWritesBestEffort';
 import { createStreamedTranscriptWriter } from '@/api/session/streamedTranscriptWriter';
 import type { TurnAssistantPreviewTracker } from '@/agent/runtime/turnAssistantPreviewTracker';
@@ -57,10 +66,14 @@ import {
   PI_PROVIDER_SESSION_FAILURE_AFTER_PROMPT_ACCEPTANCE_DIAGNOSTIC,
 } from '@/agent/runtime/session/errors/classifyPrimarySessionRuntimeIssue';
 import {
-  applyObservedAcpModelOptions,
+  applyAcpSessionModelObservation,
+  applyAcpSessionModelObservationToMetadata,
   collectAcpModelScopedConfigOptions,
   normalizeConfigOptionsArray,
-  publishAcpSessionModelsState,
+  readAcpConfigModelEvidence,
+  readAcpSessionModelObservation,
+  readAcpSessionModelsMetadata,
+  type AcpSessionModelObservation,
 } from '@/agent/acp/runtime/sessionModelsState';
 import {
   isAcpModeConfigOptionLike,
@@ -72,17 +85,23 @@ import { isGenericSubAgentToolName, readPendingLocalId } from '@happier-dev/prot
 import { canonicalizeToolNameV2 } from '@/agent/tools/normalization';
 import type {
   ProviderPromptSubmissionCallbacks,
+  ProviderPromptTurnOwner,
   ProviderPromptWithMeta,
   ProviderTurnCompletionResult,
 } from '@/agent/runtime/providerPromptSubmission';
-import { ProviderPromptSubmissionRejectedBeforeEffectError } from '@/agent/runtime/providerPromptSubmission';
+import { ProviderPromptSubmissionRejectedBeforeEffectError, ProviderPromptSubmissionUnconfirmedError } from '@/agent/runtime/providerPromptSubmission';
 import {
   computePendingModelOverrideApplication,
   computePendingSessionModeOverrideApplication,
+  resolveSessionModeOverrideFromMetadataSnapshot,
 } from '@/agent/runtime/permission/permissionModeFromMetadata';
 import type {
   SessionProviderInputConsumer,
 } from '@/agent/runtime/sessionInput/types';
+import {
+  buildProviderObservedUserPromptHandoffMeta,
+  PROVIDER_OBSERVED_USER_PROMPT_META_KEY,
+} from '@/session/shared/providerObservedUserPrompt';
 import { resolveSessionMediaDedupeKey } from '@/session/sessionMedia/sessionMediaDedupeKey';
 import type { SessionMediaPersistResult } from '@/session/sessionMedia/createAgentSessionMediaPersister';
 import { boundSessionMediaEnvelopeEntries } from '@/session/sessionMedia/boundSessionMediaEnvelopeEntries';
@@ -100,15 +119,25 @@ import {
   type NormalizedAcpPlanSnapshot,
 } from '@/agent/acp/plans';
 import { applyProviderSessionInfoUpdate } from '@/agent/acp/runtime/providerSessionInfoState';
+import { formatSessionModelChangedMessage } from '@/agent/runtime/session/formatSessionModelChangedMessage';
 import { createSessionMediaTurnState, type SessionMediaTurnState } from '@/agent/acp/runtime/sessionMediaTurnState';
 
 const ACP_FAILURE_TRACE_ENV = 'HAPPIER_ACP_FAILURE_TRACE';
+
+/** Returns the sidechain id for subagent tool activity, or null for the main thread. */
+export type AcpToolCallSidechainResolver = (call: Readonly<{
+  callId: string;
+  /** Null for permission requests and tool-start statuses, which carry only the call id. */
+  toolName: string | null;
+  input: unknown;
+  /** The main vendor session id. */
+  sessionId: string | null;
+}>) => string | null;
 
 type RuntimeSessionMediaMessage = Extract<AgentMessage, { type: 'session-media' }>;
 type RuntimeSessionMediaSource = RuntimeSessionMediaMessage['media'][number];
 type RuntimeSessionMediaPersistResult = SessionMediaPersistResult;
 type AcpPendingQueueCommon = {
-  maxPopPerWake?: number;
   drainDuringTurn?: boolean;
   drainAfterStartOrLoad?: boolean;
 };
@@ -262,9 +291,11 @@ function stringifySessionConfigOptionValue(value: string | number | boolean | nu
 }
 
 export type AcpRuntime = Readonly<{
+  promptTurnOwner?: ProviderPromptTurnOwner;
   getSessionId: () => string | null;
   /**
-   * Whether this runtime supports "steering" additional user input into an already running turn.
+   * Whether this runtime can "steer" additional user input into an already running turn now; false while
+   * the backend's running prompt waits on a provider permission or question answer.
    */
   supportsInFlightSteer: () => boolean;
   /**
@@ -272,7 +303,7 @@ export type AcpRuntime = Readonly<{
    */
   isTurnInFlight: () => boolean;
   beginTurn: () => void;
-  cancel: () => Promise<void>;
+  cancel: (options?: AgentCancelOptions) => Promise<void>;
   reset: () => Promise<void>;
   startOrLoad: (opts: { resumeId?: string | null; importHistory?: boolean; deferPendingDrain?: boolean }) => Promise<string>;
   /**
@@ -286,6 +317,8 @@ export type AcpRuntime = Readonly<{
   setSessionMode: (modeId: string) => Promise<void>;
   /** Restore the backend's mapped permission policy when a native mode override is cleared. */
   clearSessionModeOverride?: () => Promise<void>;
+  /** Apply the session's current permission mode to the running provider session; false means it needs a restart. */
+  applyPermissionModeInPlace?: () => Promise<boolean>;
   /**
    * Request a provider-native ACP session model change when supported.
    * No-op when unsupported or when the session has not been started/loaded.
@@ -312,6 +345,8 @@ export type AcpRuntime = Readonly<{
 
 export type AcpRuntimeSteerPromptOptions = InFlightSteerPromptOptions & Readonly<{
   onProviderPromptAccepted?: () => void;
+  /** The provider refused this steer before it took effect; the running turn continues without it. */
+  onProviderPromptRejected?: () => void;
 }>;
 
 export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete' | 'dispose'> & {
@@ -324,6 +359,7 @@ export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete' | '
   sendPromptWithEvidence?: (
     sessionId: string,
     prompt: string,
+    options?: AcpPromptSubmissionOptions,
   ) => Promise<AcpPromptSubmissionEvidence>;
   sendPromptPayloadWithEvidence?: (
     sessionId: string,
@@ -334,6 +370,8 @@ export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete' | '
    */
   setSessionMode?: (sessionId: string, modeId: string) => Promise<void>;
   clearSessionModeOverride?: (sessionId: string) => Promise<void>;
+  /** Take the current permission mode without a restart; false when the agent cannot. */
+  applyPermissionModeInPlace?: (sessionId: string) => Promise<boolean>;
   /**
    * Optional provider-native ACP session model change (UNSTABLE in ACP; may be unsupported).
    */
@@ -355,6 +393,8 @@ export type AcpRuntimeBackend = Omit<AgentBackend, 'waitForResponseComplete' | '
     prompt: string,
     options?: AcpRuntimeSteerPromptOptions,
   ) => Promise<AcpPromptSubmissionEvidence>;
+  /** Optional: false while a steer prompt cannot reach the running turn (see AcpBackend). */
+  isInFlightSteerWindowOpen?: () => boolean;
   setPlanStatePublisher?: (
     publisher: (snapshot: NormalizedAcpPlanSnapshot) => Promise<void>,
   ) => void;
@@ -482,6 +522,10 @@ export function createAcpRuntime(params: {
   mcpServers: Record<string, McpServerConfig>;
   permissionHandler: AcpPermissionHandler;
   onThinkingChange: (thinking: boolean) => void;
+  /** Hosts that publish presence from onThinkingChange own both its mode and delivery. */
+  keepAliveOwner?: 'host' | 'runtime';
+  promptTurnOwner?: ProviderPromptTurnOwner;
+  onProviderTurnCompleted?: (result: ProviderTurnCompletionResult) => void;
   ensureBackend: () => Promise<AcpRuntimeBackend>;
   /** Provider opt-in for binding backend session open to the enclosing runner cancellation. */
   getSessionOpenAbortSignal?: () => AbortSignal | undefined;
@@ -507,7 +551,7 @@ export function createAcpRuntime(params: {
    * session id that a successful load must return. The provider still receives
    * the original reference; the generic identity binder remains strict.
    */
-  resolveExpectedVendorSessionIdForResume?: (resumeReference: string) => string | null;
+  resolveExpectedVendorSessionIdForResume?: (resumeReference: string) => string | null | Promise<string | null>;
   /**
    * Optional in-flight steer support.
    *
@@ -534,6 +578,14 @@ export function createAcpRuntime(params: {
     onBeginTurn?: () => void;
     onToolResult?: (params: { toolName: string; callId: string; result: unknown }) => void;
     onPermissionRequest?: (params: { permissionId: string; toolName: string; payload: unknown; reason: string }) => void;
+    /**
+     * Provider-owned attribution of tool activity that a provider subagent streams into the main
+     * session. Created per attached backend; the resolver sees every tool call, result and permission
+     * request and returns the sidechain id (the launching tool call's id when it can be correlated)
+     * for subagent activity, or null for the main thread. Sidechain activity never splits the main
+     * assistant reply, and its provider call ids must already be unique across threads.
+     */
+    createToolCallSidechainResolver?: (context: Readonly<{ processEnv: NodeJS.ProcessEnv }>) => AcpToolCallSidechainResolver;
     onBeforeFlushTurn?: (params: {
       /**
        * Send an additional tool-call into the session transcript.
@@ -592,6 +644,10 @@ export function createAcpRuntime(params: {
   };
   turnAssistantPreviewTracker?: TurnAssistantPreviewTracker;
 }): AcpRuntime {
+  const setThinking = (thinking: boolean): void => {
+    params.onThinkingChange(thinking);
+    if (params.keepAliveOwner !== 'host') params.session.keepAlive(thinking, 'remote');
+  };
   let backend: AcpRuntimeBackend | null = null;
   let backendPromise: Promise<AcpRuntimeBackend> | null = null;
   let messageForwarder: ReturnType<typeof createAcpAgentMessageForwarder> | null = null;
@@ -653,6 +709,50 @@ export function createAcpRuntime(params: {
   let resetInProgress = false;
   let resetFlight: Promise<void> | null = null;
   let runtimeGeneration = 0;
+  let liveSessionModels: ReturnType<typeof readAcpSessionModelsMetadata> = null;
+  let hasLiveModelCatalog = false;
+  let observedModelId: string | null = null;
+  let pendingStartupModelReadback: string | null = null;
+  let announceModelChanges = false;
+
+  const publishStatusMessage = (message: string): void => {
+    params.messageBuffer.addMessage(message, 'status');
+    params.session.sendSessionEvent?.({ type: 'message', message });
+  };
+
+  const readStoredModels = () =>
+    readAcpSessionModelsMetadata(params.session.getMetadataSnapshot?.() ?? null, params.provider);
+
+  const observeSessionModels = (observation: AcpSessionModelObservation | null): void => {
+    if (!observation) return;
+    const previous = liveSessionModels ?? readStoredModels();
+    const next = applyAcpSessionModelObservation(params.provider, previous, observation);
+    liveSessionModels = next;
+    if (observation.availableModels !== undefined) hasLiveModelCatalog = true;
+    if (!next || !observation.currentModelId) return;
+    // A cached model selector echoed by an option update carries no new model evidence.
+    if (observation.modelEvidence === 'options_ack') return;
+    if (observation.modelEvidence === 'request_ack') {
+      if (!announceModelChanges) {
+        pendingStartupModelReadback = next.currentModelId !== observedModelId ? next.currentModelId : null;
+      } else if (pendingStartupModelReadback !== next.currentModelId) {
+        pendingStartupModelReadback = null;
+      }
+      return;
+    }
+    const previousObservedModelId = observedModelId;
+    observedModelId = next.currentModelId;
+    if (previousObservedModelId === next.currentModelId) return;
+    const isStartupReadback = pendingStartupModelReadback === next.currentModelId;
+    pendingStartupModelReadback = null;
+    if (announceModelChanges && previousObservedModelId && !isStartupReadback) {
+      // The wizard's initial catalog can settle before the provider publishes its own.
+      const catalog = hasLiveModelCatalog ? next.availableModels : readStoredModels()?.availableModels ?? next.availableModels;
+      const name = catalog.find((model) => model.id === next.currentModelId)?.name.trim();
+      publishStatusMessage(formatSessionModelChangedMessage(name || next.currentModelId));
+    }
+  };
+
   const assertRuntimeGeneration = (expectedGeneration: number): void => {
     if (runtimeGeneration === expectedGeneration) return;
     throw new AcpSessionIdentityBindingError(
@@ -728,7 +828,6 @@ export function createAcpRuntime(params: {
     let result;
     try {
       result = await pendingQueueInputConsumer.drainPending({
-        maxPopPerWake: params.pendingQueue.maxPopPerWake,
         abortSignal: controller?.signal,
         logPrefix: '[ACP]',
         reason: controller ? 'acp-pending-pump' : 'acp-start-or-load',
@@ -753,7 +852,6 @@ export function createAcpRuntime(params: {
     pendingPumpController = controller;
     void pendingQueueInputConsumer.pumpPendingWhileActive({
       abortSignal: controller.signal,
-      maxPopPerWake: params.pendingQueue.maxPopPerWake,
       shouldContinue: () => turnState.turnInFlight && pendingPumpController === controller,
       logPrefix: '[ACP]',
       reason: 'acp-active-turn',
@@ -787,6 +885,15 @@ export function createAcpRuntime(params: {
     });
     pendingTurnSettlement = tracked;
     return result;
+  };
+
+  const closeModelOutputSegment = (turn: RuntimeTurnState): void | Promise<void> => {
+    resetModelOutputSegment(turn.modelOutputState);
+    turn.lastModelOutputText = '';
+    turn.accumulatedThinkingText = '';
+    if (streamedTranscriptWriter.hasPendingSegments()) {
+      return streamedTranscriptWriter.flushAll({ reason: 'tool-call-boundary' }).then(() => undefined);
+    }
   };
 
   const closeOpenStreamedTranscriptSegmentsBeforeTurn = () => {
@@ -900,8 +1007,7 @@ export function createAcpRuntime(params: {
     stopPendingPump();
     publishInFlightSteerCapabilities(false);
     resetTurnState();
-    params.onThinkingChange(false);
-    params.session.keepAlive(false, 'remote');
+    setThinking(false);
     return turn;
   };
 
@@ -965,7 +1071,14 @@ export function createAcpRuntime(params: {
       error instanceof AcpPromptSubmissionPhaseError
       && error.phase === 'rejected_before_effect'
     ) {
-      throw createRejectedBeforeProviderEffectError(error, 'provider_rejected_before_acceptance');
+      // A backend that knows why it refused (e.g. temporarily unavailable) keeps that reason.
+      throw createRejectedBeforeProviderEffectError(
+        error.cause instanceof ProviderPromptSubmissionRejectedBeforeEffectError ? error.cause : error,
+        'provider_rejected_before_acceptance',
+      );
+    }
+    if (error instanceof AcpPromptSubmissionPhaseError && error.phase === 'effect_may_have_occurred') {
+      throw new ProviderPromptSubmissionUnconfirmedError();
     }
     return rethrowPromptError(error, turn);
   };
@@ -1375,8 +1488,7 @@ export function createAcpRuntime(params: {
     if (turn.turnAborted) return true;
     turn.turnAborted = true;
     if (turn === turnState) {
-      params.onThinkingChange(false);
-      params.session.keepAlive(false, 'remote');
+      setThinking(false);
     }
     return enqueueTurnSettlement(() => settlePromptFailure(detailRaw, turn));
   };
@@ -1392,12 +1504,14 @@ export function createAcpRuntime(params: {
     }
     const terminalTurn = captureTerminalTurn(turn);
     if (turn === turnState) retireCurrentTurn();
+    const nextTurnState = turnState;
     const permissionSettlement = abortPendingAcpPermissionRequests(
       params.permissionHandler,
       turn.turnAborted ? 'ACP runtime turn aborted' : 'ACP runtime turn ended',
       (error) => {
         logger.debug(`[${params.provider}] Failed to abort pending permission requests at turn boundary`, error);
       },
+      { keepRetainedPastTurn: !turn.turnAborted },
     );
     turn.settlement = enqueueTurnSettlement(async () => {
       if (turn.pendingTurnOutcome?.kind === 'failed') {
@@ -1489,6 +1603,17 @@ export function createAcpRuntime(params: {
         clearToolCallCache();
         reportTurnMediaOverflow(turn);
         params.turnAssistantPreviewTracker?.reset();
+      }
+
+      if (
+        params.promptTurnOwner === 'provider'
+        && terminalTurn.providerTurnId
+        && turnState === nextTurnState
+        && turnState.currentTurnId === null
+        && !turn.turnAborted
+        && (!turn.pendingTurnOutcome || turn.pendingTurnOutcome.kind === 'completed')
+      ) {
+        params.onProviderTurnCompleted?.({ assistantText: turn.modelOutputState.turnText || null });
       }
     });
     return turn.settlement;
@@ -1598,12 +1723,55 @@ export function createAcpRuntime(params: {
       if (handlerGeneration !== runtimeMetadataPublicationGeneration) return;
       params.session.sessionTurnLifecycle?.observeProviderTurnEvent();
     }) ?? null;
+    const sendAcp: AcpSendFn = (provider, body, opts) => params.session.sendAgentMessage(provider, body, opts);
     const forwarder = createAcpAgentMessageForwarder({
-      sendAcp: (provider, body, opts) => params.session.sendAgentMessage(provider, body, opts),
+      sendAcp,
       provider: params.provider,
       makeId: () => randomUUID(),
     });
-    messageForwarder = forwarder;
+    const resolveToolCallSidechainId = params.hooks?.createToolCallSidechainResolver?.({ processEnv: params.processEnv ?? process.env }) ?? null;
+    const sidechainForwarders = new Map<string, ReturnType<typeof createAcpAgentMessageForwarder>>();
+    const forwarderFor = (sidechainId: string | null): ReturnType<typeof createAcpAgentMessageForwarder> => {
+      if (!sidechainId) return forwarder;
+      let sidechainForwarder = sidechainForwarders.get(sidechainId);
+      if (!sidechainForwarder) {
+        sidechainForwarder = createAcpAgentMessageForwarder({
+          sendAcp,
+          provider: params.provider,
+          sidechainId,
+          preserveProviderCallIds: true,
+          makeId: () => randomUUID(),
+        });
+        sidechainForwarders.set(sidechainId, sidechainForwarder);
+      }
+      return sidechainForwarder;
+    };
+    const readMessageSidechainId = (msg: AgentMessage): string | null => {
+      if (!resolveToolCallSidechainId) return null;
+      try {
+        if (msg.type === 'tool-call') {
+          return resolveToolCallSidechainId({ callId: msg.callId, toolName: msg.toolName, input: msg.args, sessionId });
+        }
+        if (msg.type === 'tool-result') {
+          return resolveToolCallSidechainId({ callId: msg.callId, toolName: msg.toolName, input: undefined, sessionId });
+        }
+        const callId = msg.type === 'permission-request' ? readNonBlankOpaqueIdentifier(msg.id)
+          : msg.type === 'status' ? readNonBlankOpaqueIdentifier(msg.toolCallId)
+            : null;
+        if (callId) return resolveToolCallSidechainId({ callId, toolName: null, input: undefined, sessionId });
+      } catch (error) {
+        logger.warn(`[${params.provider}] Subagent tool attribution failed; keeping the call in the main thread`, error);
+      }
+      return null;
+    };
+    messageForwarder = {
+      forward: forwarder.forward,
+      dispose: () => {
+        forwarder.dispose();
+        for (const sidechainForwarder of sidechainForwarders.values()) sidechainForwarder.dispose();
+        sidechainForwarders.clear();
+      },
+    };
 
     const handleProviderSessionInfoMessage = (msg: AgentMessage): boolean => {
       if (msg.type !== 'event' || msg.name !== 'session_info_update') return false;
@@ -1622,24 +1790,15 @@ export function createAcpRuntime(params: {
       return true;
     };
 
-    const closeModelOutputSegment = (turn: RuntimeTurnState): void | Promise<void> => {
-      resetModelOutputSegment(turn.modelOutputState);
-      turn.lastModelOutputText = '';
-      if (streamedTranscriptWriter.hasPendingSegments()) {
-        return streamedTranscriptWriter.flushAll({ reason: 'tool-call-boundary' }).then(() => undefined);
-      }
-    };
-
     b.onMessage((msg: AgentMessage) => {
       if (handlerGeneration !== runtimeMetadataPublicationGeneration) return;
       if (handleProviderSessionInfoMessage(msg)) return;
       if (msg.type === 'status') {
         if (msg.status === 'running' && !turnState.turnInFlight && !turnState.currentTurnId) {
           ensureCurrentTurnId();
-          params.onThinkingChange(true);
-          params.session.keepAlive(true, 'remote');
+          setThinking(true);
         }
-        if (isModelOutputSegmentBoundary(msg)) {
+        if (isModelOutputSegmentBoundary(msg, turnState.modelOutputState) && !readMessageSidechainId(msg)) {
           const turn = turnState;
           void enqueueTurnSettlement(() => closeModelOutputSegment(turn));
         }
@@ -1685,12 +1844,14 @@ export function createAcpRuntime(params: {
           void abortPendingAcpPermissionRequests(params.permissionHandler, 'ACP runtime status:error', (error) => {
             logger.debug(`[${params.provider}] Failed to abort pending permission requests after status:error`, error);
           });
-          params.onThinkingChange(false);
-          params.session.keepAlive(false, 'remote');
+          setThinking(false);
         }
-        if (msg.status === 'idle' && (!turnState.turnInFlight || msg.turnFinished)) {
+        if (msg.status === 'idle' && (!turnState.turnInFlight || msg.turnFinished || msg.turnCancelled)) {
           const turn = turnState;
-          const completion = msg.turnFinished ? waitForTurnResponse(b, turn) : undefined;
+          if (msg.turnCancelled && !turn.turnAborted && (turn.currentTurnId || turn.turnInFlight)) {
+            rememberTurnOutcome({ kind: 'aborted', stopReason: 'cancelled' }, turn);
+          }
+          const completion = msg.turnFinished && !msg.turnCancelled ? waitForTurnResponse(b, turn) : undefined;
           void flushCapturedTurn(turn, completion).catch((error) => {
             logger.infoFile(`[${params.provider}] Failed to settle provider turn`, error);
           });
@@ -1698,6 +1859,8 @@ export function createAcpRuntime(params: {
         return;
       }
       const turn = turnState;
+      const sidechainId = readMessageSidechainId(msg);
+      const threadForwarder = forwarderFor(sidechainId);
       const applyMessage = (): void | Promise<void> => {
         switch (msg.type) {
           case 'model-output': {
@@ -1743,9 +1906,15 @@ export function createAcpRuntime(params: {
             // text-derived id would collapse legitimate repeats of identical prompt text
             // (e.g. two "continue" injections) into one transcript row. Commit retries reuse
             // the localId captured by this single enqueue, so delivery stays idempotent.
+            // When the provider reports which host input this prompt belongs to, the row records
+            // it; the row's own localId stays occurrence-unique.
             return params.session.sendUserTextMessageCommitted(msg.text, {
               localId: `provider-user-prompt:${randomUUID()}`,
-              meta: { providerObservedUserPrompt: true, provider: params.provider },
+              meta: {
+                [PROVIDER_OBSERVED_USER_PROMPT_META_KEY]: true,
+                provider: params.provider,
+                ...(msg.handoffLocalId !== undefined ? buildProviderObservedUserPromptHandoffMeta(msg.handoffLocalId) : {}),
+              },
               provenance: observedTranscriptProvenance,
             }).catch((error) => {
               if (!turn.turnAborted) {
@@ -1766,7 +1935,7 @@ export function createAcpRuntime(params: {
 
             params.messageBuffer.addMessage(`Executing: ${msg.toolName}`, 'tool');
             recordToolCall(msg.callId, msg.toolName);
-            forwarder.forward(msg);
+            threadForwarder.forward(msg);
             break;
           }
 
@@ -1789,7 +1958,7 @@ export function createAcpRuntime(params: {
                 : JSON.stringify(msg.result ?? '').slice(0, 200);
               params.messageBuffer.addMessage(`Result: ${outputText}`, 'result');
             }
-            forwardToolResultWithMedia(msg, (next) => forwarder.forward(next), turn);
+            forwardToolResultWithMedia(msg, (next) => threadForwarder.forward(next), turn);
 
             if (typeof originToolName === 'string' && originToolName.length > 0) {
               try {
@@ -1926,9 +2095,11 @@ export function createAcpRuntime(params: {
             } catch (e) {
               logger.debug(`[${params.provider}] Failed to run permission-request hook (non-fatal)`, e);
             }
-            resetModelOutputSegment(turn.modelOutputState);
-            turn.lastModelOutputText = '';
-            return streamedTranscriptWriter.flushAll({ reason: 'tool-call-boundary' }).then(() => undefined).finally(() => {
+            if (sidechainId) {
+              threadForwarder.forward(msg);
+              break;
+            }
+            return Promise.resolve(closeModelOutputSegment(turn)).finally(() => {
               forwarder.forward(msg);
             });
           }
@@ -1938,8 +2109,7 @@ export function createAcpRuntime(params: {
             if (name === 'message') {
               const message = asRecord(msg.payload)?.message;
               if (typeof message === 'string' && message.trim()) {
-                params.messageBuffer.addMessage(message, 'status');
-                params.session.sendSessionEvent?.({ type: 'message', message });
+                publishStatusMessage(message);
               }
             }
             if (name === 'connected-service-runtime-auth-recovery') {
@@ -2004,20 +2174,15 @@ export function createAcpRuntime(params: {
                 );
               }
             }
-            if (name === 'session_models_state') {
-              publishAcpSessionModelsState({
-                session: {
-                  updateMetadata: (updater) => publishRuntimeMetadataBestEffort(
-                    updater,
-                    'session_models_state',
-                  ),
-                },
-                provider: params.provider,
-                payload: msg.payload,
-                logPrefix: `[${params.provider}]`,
-                reason: 'session_models_state',
-                requireAvailableModels: true,
-              });
+            if (name === 'session_models_state' || name === 'current_model_update') {
+              const observation = readAcpSessionModelObservation(msg.payload, name === 'session_models_state');
+              if (observation) {
+                observeSessionModels(observation);
+                publishRuntimeMetadataBestEffort(
+                  (metadata) => applyAcpSessionModelObservationToMetadata(metadata, params.provider, observation),
+                  name,
+                );
+              }
             }
             if ((name === 'config_options_state' || name === 'config_options_update')
               && Array.isArray(asRecord(msg.payload)?.configOptions)) {
@@ -2031,11 +2196,7 @@ export function createAcpRuntime(params: {
 
                 if (!modelOpt || !Array.isArray(modelOpt.options)) return null;
 
-                const currentValue = modelOpt.currentValue;
-                const currentModelId =
-                  typeof currentValue === 'string'
-                    ? currentValue
-                    : (typeof currentValue === 'number' && Number.isFinite(currentValue) ? String(currentValue) : (typeof currentValue === 'boolean' ? (currentValue ? 'true' : 'false') : ''));
+                const currentModelId = stringifySessionConfigOptionValue(modelOpt.currentValue);
                 if (!currentModelId) return null;
 
                 const availableModels = modelOpt.options
@@ -2069,6 +2230,20 @@ export function createAcpRuntime(params: {
                 return { currentModeId, availableModes };
               })();
 
+              const modelObservation = derivedModels && readAcpSessionModelObservation({
+                ...derivedModels,
+                modelEvidence: readAcpConfigModelEvidence(payloadRecord, modelOpt?.id),
+              }, true);
+              const modelOptions = !params.deriveSessionModelsFromConfigOptions
+                ? collectAcpModelScopedConfigOptions(configOptions.filter((option) => option !== modelOpt))
+                : undefined;
+              const observation = modelObservation
+                ? { ...modelObservation, modelOptions }
+                : !modelOpt && modelOptions
+                  ? { modelOptions, observedAt: Date.now() }
+                  : null;
+              observeSessionModels(observation);
+
               publishRuntimeMetadataBestEffort(
                 (metadata) => {
                   const now = Date.now();
@@ -2085,36 +2260,8 @@ export function createAcpRuntime(params: {
                     next = { ...next, sessionConfigOptionsV1: sessionConfigOptions, acpConfigOptionsV1: sessionConfigOptions };
                   }
 
-                  const previousModels = readNewestSessionModelsMetadataStateV1(metadata as unknown as Record<string, unknown>);
-                  const modelSnapshot = derivedModels ?? (
-                    !params.deriveSessionModelsFromConfigOptions
-                      && Array.isArray(payloadRecord?.configOptions)
-                      && !modelOpt
-                      && previousModels?.provider === params.provider
-                      ? previousModels
-                      : null
-                  );
-                  if (modelSnapshot) {
-                    const availableModels = params.deriveSessionModelsFromConfigOptions
-                      ? modelSnapshot.availableModels
-                      : applyObservedAcpModelOptions(
-                        modelSnapshot.availableModels,
-                        modelSnapshot.currentModelId,
-                        collectAcpModelScopedConfigOptions(configOptions.filter((option) => option !== modelOpt)),
-                        previousModels?.provider === params.provider ? previousModels.availableModels : [],
-                      );
-                    if (previousModels?.provider !== params.provider
-                      || previousModels.currentModelId !== modelSnapshot.currentModelId
-                      || !isDeepStrictEqual(previousModels.availableModels, availableModels)) {
-                      const sessionModels = {
-                        v: 1 as const,
-                        provider: params.provider,
-                        updatedAt: derivedModels ? now : previousModels?.updatedAt ?? 0,
-                        currentModelId: modelSnapshot.currentModelId,
-                        availableModels: reconcileAcpCatalogRows(previousModels?.availableModels, availableModels),
-                      };
-                      next = { ...next, sessionModelsV1: sessionModels, acpSessionModelsV1: sessionModels };
-                    }
+                  if (observation) {
+                    next = applyAcpSessionModelObservationToMetadata(next, params.provider, observation);
                   }
                   const previousModes = metadata.sessionModesV1 ?? metadata.acpSessionModesV1;
                   if (derivedModes && (previousModes?.provider !== params.provider
@@ -2145,32 +2292,35 @@ export function createAcpRuntime(params: {
                     if (isPublishedSessionModesCurrent(metadata, currentModeId)) return metadata;
                     const prev = metadata.sessionModesV1 ?? metadata.acpSessionModesV1;
                     const availableModes = Array.isArray(prev?.availableModes) ? prev.availableModes : [];
+                    const completedModeId = payloadRecord?.completedModeId;
+                    const override = typeof completedModeId === 'string'
+                      ? resolveSessionModeOverrideFromMetadataSnapshot({ metadata })
+                      : null;
+                    // A provider can finish a workflow independently of the picker. Clear only the
+                    // already-applied request, leaving a newer selection queued by another client.
+                    const completedOverride = typeof completedModeId === 'string'
+                      && prev?.provider === params.provider && prev.currentModeId === completedModeId
+                      && override?.modeId === completedModeId && override.updatedAt <= prev.updatedAt;
+                    const updatedAt = Date.now();
                     const sessionModes = {
                       v: 1 as const,
                       provider: params.provider,
-                      updatedAt: Date.now(),
+                      updatedAt,
                       currentModeId,
                       availableModes,
                     };
-                    return {
+                    const next = {
                       ...metadata,
                       sessionModesV1: sessionModes,
                       acpSessionModesV1: sessionModes,
                     };
+                    return completedOverride ? computeNextMetadataStringOverrideV1({
+                      metadata: next, overrideKey: SESSION_MODE_OVERRIDE_KEY, valueKey: 'modeId', value: '', updatedAt,
+                    }) as Metadata : next;
                   },
                   'current_mode_update',
                 );
               }
-            }
-            if (name === 'current_model_update') {
-              publishAcpSessionModelsState({
-                session: { updateMetadata: (updater) => publishRuntimeMetadataBestEffort(updater, 'current_model_update') },
-                provider: params.provider,
-                payload: msg.payload,
-                logPrefix: `[${params.provider}]`,
-                reason: 'current_model_update',
-                preservePreviousAvailableModels: true,
-              });
             }
             if (name === 'thinking') {
               const payloadRecord = asRecord(msg.payload);
@@ -2210,7 +2360,7 @@ export function createAcpRuntime(params: {
           && isThinkingToolName(msg.type === 'tool-result'
             ? toolNameByCallId.get(msg.callId)?.toolName ?? msg.toolName
             : msg.toolName);
-        if (isModelOutputSegmentBoundary(msg) && !thinkingToolBoundary) {
+        if (isModelOutputSegmentBoundary(msg, turn.modelOutputState) && !thinkingToolBoundary && !sidechainId) {
           const segmentFlush = closeModelOutputSegment(turn);
           if (segmentFlush) return segmentFlush.then(applyMessage);
         }
@@ -2266,17 +2416,17 @@ export function createAcpRuntime(params: {
     }
   };
 
-  const resolveAcpModeSetMethod = (): 'set_mode' | 'config_option' => {
+  const resolveAcpModeSetMethod = (): 'set_mode' | 'config_option' | 'set_mode_then_config' => {
     try {
       const descriptor = getAgentSessionModeDescriptor(params.provider as AgentId);
       return descriptor.acpModeSetMethod
-        ?? (descriptor.runtimeSwitch === 'acp-config-option' ? 'config_option' : 'set_mode');
+        ?? (descriptor.runtimeSwitch === 'acp-config-option' ? 'config_option' : 'set_mode_then_config');
     } catch (error) {
       logger.debug(
         `[${params.provider}] Failed to resolve provider mode set method; falling back to session/set_mode`,
         error
       );
-      return 'set_mode';
+      return 'set_mode_then_config';
     }
   };
 
@@ -2291,6 +2441,12 @@ export function createAcpRuntime(params: {
     const b = await ensureBackend();
     const modeConfigOptionId = resolveAcpModeConfigOptionId();
     const modeSetMethod = resolveAcpModeSetMethod();
+
+    if (modeSetMethod === 'set_mode') {
+      if (!b.setSessionMode) throw new Error('The active ACP backend cannot set session modes');
+      await b.setSessionMode(activeSessionId, normalizedModeId);
+      return;
+    }
 
     if (modeSetMethod === 'config_option') {
       if (b.setSessionConfigOption) {
@@ -2372,7 +2528,11 @@ export function createAcpRuntime(params: {
         await b.setSessionConfigOption(activeSessionId, configId, value);
       }
     };
-    if (modelSetMethod === 'config_option') {
+    // A provider applying models through its model config option still uses session/set_model on a
+    // session that does not advertise that option (e.g. an older CLI that only lists legacy models).
+    const sessionAdvertisesModelOption = modelConfigOptionId !== null && (typeof b.getSessionConfigOptionsState !== 'function'
+      || (b.getSessionConfigOptionsState() ?? []).some((option) => option.id === modelConfigOptionId));
+    if (modelSetMethod === 'config_option' && sessionAdvertisesModelOption) {
       if (b.setSessionConfigOption && modelConfigOptionId) {
         await b.setSessionConfigOption(activeSessionId, modelConfigOptionId, resolvedModelId);
         await applyCompanionConfigUpdates();
@@ -2442,6 +2602,7 @@ export function createAcpRuntime(params: {
     prompt: string,
     callbacks: ProviderPromptSubmissionCallbacks = {},
     metadata?: Record<string, unknown>,
+    hostInputLocalId?: string | null,
   ): Promise<void> => {
     const turn = turnState;
     if (!sessionId) {
@@ -2463,7 +2624,9 @@ export function createAcpRuntime(params: {
       } else if (metadata && b.sendPromptPayload) {
         await b.sendPromptPayload(sessionId, { text: prompt, meta: metadata });
       } else if (b.sendPromptWithEvidence) {
-        submissionEvidence = await b.sendPromptWithEvidence(sessionId, prompt);
+        submissionEvidence = hostInputLocalId
+          ? await b.sendPromptWithEvidence(sessionId, prompt, { hostInputLocalId })
+          : await b.sendPromptWithEvidence(sessionId, prompt);
       } else {
         await b.sendPrompt(sessionId, prompt);
       }
@@ -2471,6 +2634,10 @@ export function createAcpRuntime(params: {
       rethrowAcpPromptSubmissionError(error, turn);
     }
     await callbacks.onProviderPromptSubmitted?.();
+    if (submissionEvidence?.kind === 'terminal_handoff') {
+      callbacks.onProviderPromptHandedOff?.();
+      return;
+    }
 
     let responseCompletion: Promise<AcpTurnOutcome | void> | null = null;
     try {
@@ -2514,7 +2681,8 @@ export function createAcpRuntime(params: {
 
   return {
     getSessionId: () => sessionId,
-    supportsInFlightSteer: () => inFlightSteerEnabled,
+    promptTurnOwner: params.promptTurnOwner ?? 'host',
+    supportsInFlightSteer: () => inFlightSteerEnabled && backend?.isInFlightSteerWindowOpen?.() !== false,
     isTurnInFlight: () => turnState.turnInFlight,
 
     async isProviderNativeCommand(prompt: string): Promise<boolean> {
@@ -2535,8 +2703,7 @@ export function createAcpRuntime(params: {
       publishInFlightSteerCapabilities(true);
       ensureCurrentTurnId();
       startPendingPumpIfNeeded();
-      params.onThinkingChange(true);
-      params.session.keepAlive(true, 'remote');
+      setThinking(true);
       try {
         params.hooks?.onBeginTurn?.();
       } catch (e) {
@@ -2544,19 +2711,34 @@ export function createAcpRuntime(params: {
       }
     },
 
-    async cancel(): Promise<void> {
+    async cancel(options?: AgentCancelOptions): Promise<void> {
       if (!sessionId) return;
       const providerSessionId = sessionId;
       const turn = turnState;
+      if (params.promptTurnOwner === 'provider') {
+        const requestedTurnId = turn.currentTurnId;
+        // The loaded provider owns this Stop. Do not reopen the backend or wait on Session I/O
+        // before dispatching, since a replacement terminal connection could own another turn.
+        const cancellation = backend?.cancel(providerSessionId);
+        const permissionSettlement = abortPendingAcpPermissionRequests(params.permissionHandler, 'Aborted by user');
+        try {
+          await cancellation;
+          if (requestedTurnId && turnState === turn && turn.currentTurnId === requestedTurnId && !turn.settlement) {
+            rememberTurnOutcome({ kind: 'aborted', stopReason: 'cancelled' }, turn);
+          }
+        } finally {
+          await permissionSettlement;
+        }
+        return;
+      }
       turn.turnAborted = true;
       turn.pendingTurnOutcome = { kind: 'aborted', stopReason: 'cancelled' };
       stopPendingPump();
       publishInFlightSteerCapabilities(false);
-      params.onThinkingChange(false);
-      params.session.keepAlive(false, 'remote');
+      setThinking(false);
       try {
         const b = await ensureBackend();
-        await b.cancel(providerSessionId);
+        await b.cancel(providerSessionId, options);
       } finally {
         if (turnState === turn) await flushCapturedTurn(turn);
         else await pendingTurnSettlement;
@@ -2581,13 +2763,17 @@ export function createAcpRuntime(params: {
         completedStartOrLoadIntentKey = null;
         sessionId = null;
         pendingProviderSessionInfo = null;
+        liveSessionModels = null;
+        hasLiveModelCatalog = false;
+        observedModelId = null;
+        pendingStartupModelReadback = null;
+        announceModelChanges = false;
         turnState.turnInFlight = false;
         publishInFlightSteerCapabilities(false);
         resetTurnState();
         clearToolCallCache();
         stopPendingPump();
-        params.onThinkingChange(false);
-        params.session.keepAlive(false, 'remote');
+        setThinking(false);
         messageForwarder?.dispose();
         messageForwarder = null;
         stopObservingProviderTurnEvents?.();
@@ -2653,10 +2839,11 @@ export function createAcpRuntime(params: {
           ? {
               kind: 'resume',
               expectedVendorSessionId: params.resolveExpectedVendorSessionIdForResume
-                ? params.resolveExpectedVendorSessionIdForResume(resumeReference) ?? ''
+                ? (await params.resolveExpectedVendorSessionIdForResume(resumeReference)) ?? ''
                 : resumeReference,
             }
           : { kind: 'create' };
+        assertRuntimeGeneration(operationGeneration);
         const opened = await identityBinding.open({
           intent,
           openSession: async (identityContext) => {
@@ -2698,6 +2885,7 @@ export function createAcpRuntime(params: {
         assertRuntimeGeneration(operationGeneration);
         await applyStartupModelOverride();
         assertRuntimeGeneration(operationGeneration);
+        announceModelChanges = true;
         if (params.pendingQueue?.drainAfterStartOrLoad === true && opts.deferPendingDrain !== true) {
           const controller = new AbortController();
           startupDrainController = controller;
@@ -2749,6 +2937,12 @@ export function createAcpRuntime(params: {
       if (!sessionId) return;
       const b = await ensureBackend();
       await b.clearSessionModeOverride?.(sessionId);
+    },
+
+    async applyPermissionModeInPlace(): Promise<boolean> {
+      if (!sessionId) return false;
+      const b = await ensureBackend();
+      return await b.applyPermissionModeInPlace?.(sessionId) === true;
     },
 
     async setSessionModel(modelId: string): Promise<void> {
@@ -2810,7 +3004,14 @@ export function createAcpRuntime(params: {
       if (!b.sendSteerPrompt && !b.sendSteerPromptWithEvidence) {
         throw new Error(`${params.provider} ACP backend does not support in-flight steer`);
       }
-      const { onProviderPromptAccepted, ...deliveryIdentity } = options ?? {};
+      // ACP output carries no message identity, so the reply to a steered message would extend
+      // the assistant row streamed before it. Cut that row in provider-event order; the steer is
+      // not held behind the row's durable commit.
+      const steeredTurn = turnState;
+      void enqueueTurnSettlement(() => closeModelOutputSegment(steeredTurn)).catch((error) => {
+        logger.infoFile(`[${params.provider}] Failed to close the assistant row before a steer`, error);
+      });
+      const { onProviderPromptAccepted, onProviderPromptRejected, ...deliveryIdentity } = options ?? {};
       let submissionEvidence: AcpPromptSubmissionEvidence | null = null;
       if (b.sendSteerPromptWithEvidence) {
         submissionEvidence = await b.sendSteerPromptWithEvidence(
@@ -2826,7 +3027,11 @@ export function createAcpRuntime(params: {
       if (submissionEvidence?.kind === 'effect_may_have_occurred') {
         void submissionEvidence.finalResponseEvidence.then(
           () => onProviderPromptAccepted?.(),
-          () => undefined,
+          (error: unknown) => {
+            if (error instanceof AcpPromptSubmissionPhaseError && error.phase === 'rejected_before_effect') {
+              onProviderPromptRejected?.();
+            }
+          },
         );
       } else {
         onProviderPromptAccepted?.();
@@ -2838,7 +3043,7 @@ export function createAcpRuntime(params: {
     },
 
     async sendPromptWithMeta(promptParams: ProviderPromptWithMeta): Promise<void> {
-      await sendPromptToProvider(promptParams.text, promptParams, promptParams.meta);
+      await sendPromptToProvider(promptParams.text, promptParams, promptParams.meta, promptParams.localId);
     },
 
     async compactContext(command: string): Promise<void> {

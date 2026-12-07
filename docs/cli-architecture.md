@@ -212,6 +212,10 @@ convergence, after the replacement socket settles its Runtime Activity publisher
 registration on relays that support the publisher fence. The writer waits for
 any in-flight attempt, then retries with the original local id and terminal state.
 Pending input materialization becomes eligible once the replay attempt settles.
+
+The writer batches live appends on a 100 ms default interval. Set
+`HAPPIER_STREAM_LIVE_INTERVAL_MS` to tune it. Opening snapshots and terminal
+publications bypass the batching window.
 The subscription ends when the snapshots settle or the writer is discarded.
 Retention lasts for the lifetime of the session client in the current process.
 
@@ -270,6 +274,14 @@ restart, or other recovery. A healthy long tool call may also be silent. It does
 not detect idle-process CPU spins, establish the cause of a hang, or replace
 provider-specific terminal dialog recovery and task-activity tracking.
 
+## Claude unified terminal startup dialogs (development)
+
+The Claude terminal screen parser identifies the workspace trust chooser. The
+dialog registry maps both visible choices by label and uses either a visible
+shortcut or verified focus navigation. The same mapping serves in-app answers
+and saved trust policies. An incomplete trust capture or a first-run security
+notice uses the existing terminal action without sending terminal input.
+
 ## CLI entry flow
 
 ```mermaid
@@ -321,18 +333,17 @@ strip it during writeback; this addition does not provide lossless old-editor
 round trips. The successor line translates the preference into its native
 preferred-Agent model rather than adding another default field.
 
-### Profile restoration on resume (development)
+### Profile environment on daemon launch (development)
 
 The daemon runtime snapshot restores the session's persisted `profileId` when a
 resume or respawn caller omits it. An explicit empty identity selects no profile.
-Before launching an existing session, the child-environment owner uses the same
-profile lookup, target compatibility, template expansion and saved-secret
-resolver as `--profile`. Explicit session environment values win; a selected
-saved-secret binding wins over ambient daemon credentials. Missing profiles,
-unavailable account settings, and unavailable bound secrets fail spawn validation
-instead of silently launching with native authentication. Sessions without a
-profile retain their existing behavior. This correction requires the updated
-CLI daemon; it does not change the resume RPC or session metadata format.
+For fresh and resumed sessions with a profile ID, the child-environment owner
+uses the same profile lookup, target compatibility, template expansion and
+saved-secret resolver as `--profile`. Explicit session environment values take
+precedence over the profile. A selected saved-secret binding takes precedence
+over ambient daemon credentials. Missing profiles, unavailable account settings,
+and unavailable bound secrets fail spawn validation. This behavior requires an
+updated CLI daemon and uses the existing spawn RPC and session metadata format.
 
 ## Automated session targets and permissions (development)
 
@@ -589,6 +600,12 @@ that the saved Session is inactive. An active Session or an unavailable read
 leaves termination unconfirmed; cached UI activity and transport errors do not
 prove that a process stopped.
 
+After a daemon restart, explicit Stop and the Resume repair path can retire
+a legacy plain or Windows terminal attachment using persisted runner markers
+from the current daemon scope. A Windows attachment must name the same runner
+PID. Stop requires positive evidence that the runner exited and removes the
+captured attachment only if it still matches the record on disk.
+
 ### Confirmed daemon stop outcomes (development)
 
 Current 0.2 development source reports `not_running` separately from a confirmed `stopped`
@@ -712,6 +729,11 @@ directory in-process; bootstrap reads `daemon status --json` through `createSele
 (inherited relay selectors cleared) plus each pinned service's status from `daemon service list
 --json`.
 
+On Linux and macOS, payload cleanup checks process arguments and files in use before removing
+any version outside the current and previous slots. A running daemon or runner can keep an older
+version on disk until it exits. When the check cannot establish safe cleanup, the updater retains
+the older versions and reports a warning.
+
 **Windows.** The two local paths differ. `happier self update` stops the payload's processes before
 activation (`quiesceInstalledCliWindowsPayloadOwners`: `service stop`, `daemon stop --all
 --kill-sessions`, `taskkill /T` — **running sessions are ended**, on every relay), as the installer
@@ -777,7 +799,12 @@ fails the task instead, so a refused attempt is never shown as started. The upda
 service restart because systemd uses `KillMode=process` and launchd `AbandonProcessGroup`. The
 outcome is observed when the machine reconnects: its metadata carries the new (or restored)
 version and `lastUpdate`; an attempt that ended without a restart (e.g. the download failed) is
-republished by the still-running daemon when the updater records it. npm/Homebrew installs are refused with their exact update command
+republished by the still-running daemon when the updater records it. After a successful install,
+`readCliUpdateFacts` publishes `restartRequiredVersion` if the ring's active install marker matches
+that attempt and the daemon still runs a different version. The remote Updates row shows that
+installed version and asks for a restart on the machine. A daemon started on the target version
+omits the fact. Older daemon and UI versions can exchange the existing facts without this optional
+field. npm/Homebrew installs are refused with their exact update command
 (`cli_not_managed`). Windows reports `canUpdateRemotely: false`: its update stops the payload's
 processes with `taskkill /T`, which would end the updater (a descendant of the daemon), and Task
 Scheduler's treatment of a detached descendant across `/End` is unverified.
@@ -1009,6 +1036,11 @@ agent work — so the service is only ever stopped by an answer that was actuall
 quit, an OS shutdown or a logout that kills the app part-way through leaves it running, and an
 update relaunch never asks at all. Nothing waits on a timer: a quit the webview cannot finish is
 finished by pressing Quit again.
+
+When a native system task is in flight, the desktop shell defers Quit until the task store is
+idle, then runs the same shutdown policy with the original request. A tray status refresh can
+briefly defer Quit without showing a setup error or requiring another click. An executor's final
+result is insufficient to resume Quit until the child has exited.
 
 **Which quit gestures reach the handoff.** Only `app.exit` produces `RunEvent::ExitRequested`, so a
 quit reaches the handoff exactly when it goes through a menu item this app owns. Two menus do, and
@@ -1520,14 +1552,19 @@ Claude's existing spawn owner disables prompt suggestions through that environme
 the readiness parser continues to protect genuine user drafts.
 
 Terminal-host setup failures keep the released `SPAWN_FAILED` result and attach optional,
-protocol-owned `terminal_host_unavailable` detail. Missing supported Herdr/Zellij
+protocol-owned `terminal_host_unavailable` detail. Missing supported Herdr/Zellij/agent-manager
 installations and an unsupported running Herdr server are setup failures, not provider
-errors or automatic retry instructions. The creation UI explains installation/update or
+errors or automatic retry instructions. agent-manager publishes no availability capability,
+so the daemon checks for agent-manager 0.50.0 or newer before it starts any agent-manager
+presentation and refuses it on native Windows. The creation UI explains installation/update or
 host selection and retains the draft. Other startup failures keep their existing classification.
 
 The daemon resolves presentation through provider-owned launch hooks before choosing
-a terminal host. Runtimes with a real terminal surface can open in tmux, zellij, or
-Herdr; headless ACP runtimes do not acquire a synthetic TUI. Codex App Server and
+a terminal host. Runtimes with a real terminal surface can open in tmux, zellij,
+Herdr, or agent-manager; headless ACP runtimes do not acquire a synthetic TUI.
+agent-manager follows the Zellij presentation: each Happier terminal is its own
+agent-manager row, and `happier attach` opens that row's tmux session on
+agent-manager's private server, because agent-manager has no attach command. Codex App Server and
 OpenCode server open their native TUI against the existing provider session rather
 than starting another provider conversation. Hosted and ordinary runners share
 daemon registration and webhook completion. The common owner binds the reported
@@ -1554,6 +1591,12 @@ host creation and records it in the attachment for subsequent control and attach
 The shared tmux spawn owner creates a missing socket root before contacting tmux;
 passing the root only into the pane's environment would create the host on the
 ambient server while recording a different attachment endpoint.
+On macOS, a new Happier-owned tmux host defaults to a private socket root scoped
+to the Happier installation and its executable path. An update can change the
+path macOS uses for protected-folder grants while the previous tmux server is
+still running. New hosts use the current executable's socket. Existing
+attachments continue to use their recorded sockets, and explicit socket roots
+and shared tmux sessions retain their selected server.
 For these shared provider-attach runtimes, the hosted native TUI is optional:
 `spawnHooks.resolveDaemonTerminalPresentation` keeps the controller headless,
 and `createSharedProviderLocalControl.onTerminalExit` releases the local-control
@@ -1696,6 +1739,61 @@ inventory withdraws its choices; a failed discovery retains the last published
 choices. This accommodates V2's initially empty plugin inventory without polling
 or weakening validation against the server's current model inventory.
 
+herdr-core (`hc`, the terminal server behind the Herdr app) is a separate runtime from the
+Herdr terminal multiplexer: its API has terminals, labels and documents, not sessions,
+workspaces and panes. It is therefore its own explicit host, `herdr_core`, owned by
+`integrations/herdrCore`, and is never selected by `auto` or as a substitute for `herdr`.
+The implementation follows herdr-core's published protocol (generation 1, from `hc schema`
+and its `schema/README.md`, observed on `0.1.22`):
+
+- `endpoint.ts` resolves the client socket by herdr-core's documented endpoint order
+  (`HC_SOCKET`, `HC_TERMINAL_SOCKET` inside a terminal, then the directory selected for
+  `HC_SESSION` using the runtime, per-user, and state directory rules). It checks for a
+  socket only in that directory. It never starts a core. A missing socket fails launch closed
+  with `installation_unavailable`. A core is admitted by the protocol generation and methods
+  `hello` advertises, not by parsing a version.
+- `client.ts` speaks JSON-RPC over that socket, one request per plain-mode connection.
+  Literal input for runtime controls has no request method (`terminal.send` always submits and
+  `terminal.keys` accepts only named keys), so it uses a framed attach stream at the terminal's
+  current size and tags the bytes as `AUTOMATIC_INPUT` when negotiated, leaving herdr-core's
+  human quiet period and draft detection untouched. The client checks the program identity
+  in the attach reply and again after Core acknowledges detach, since detach can discard a
+  queued exit notification.
+- `adapter.ts` launches through the shared `terminalHost/launchSpec.ts` handoff (also used by
+  Herdr and Agent Manager), so launch environment never
+  crosses the host API. A herdr-core terminal starts in the core's environment, so the adapter
+  refuses a `preparedLaunch` (an optional native client whose spec expects its host to supply
+  the environment) as `not_started`. The adapter keeps the handoff when a launch error
+  could have occurred after dispatch. Liveness, adoption, input and `happier attach`
+  (`terminal/attachment/herdrCoreAttach.ts`) require a live process, the session label, and
+  the managed runner's command. Herdr Core can restart a lost kept terminal as a shell
+  with the same address and labels. Happier retires the attachment and leaves that shell available.
+  Herdr Core keeps a
+  finished terminal (its last screen and exit code) until it is removed, which tmux, zellij and
+  Herdr panes do not, so the shared confirmed-dead retirement in
+  `terminal/attachment/terminalHostDisposition.ts` calls the optional adapter hook
+  `releaseEndedHost`; the herdr-core adapter removes the record only when it is finished and
+  still describes the session's managed runner. A failure there is logged and never holds
+  the retirement. Placement copies `herdr.space` from the live terminal
+  whose folder most closely contains the session directory, the documented way for an
+  `hc`-started terminal to opt into a space; the app's layout document is not read.
+- Prompt delivery is one `terminal.send` under the shared prompt-submission owner and the
+  prompt write budget. A `blocked` status (a permission or question dialog) is read before
+  the write is authorized and defers with `permission_blocked`. The core holds a send while a
+  person has an unsent draft (up to 60 s) and cancels it when the client disconnects (observed
+  on `0.1.22`), so a send that outlives the budget is not delivered late.
+
+The daemon hosts only the provider-presentation launch on this host (the Claude unified
+terminal). `isTerminalPresentationHostable` in `daemon/spawnHooks.ts` refuses runner and
+optional-client presentations with a spawn error instead of running them outside the selected
+host; a provider with no terminal presentation starts headless, as with every other host. The
+daemon also admits the running core before spawning the runner, resolving the socket from the
+runner's environment (a session or profile environment can name another core), so a missing or
+unsupported core is a spawn refusal (`terminal_host_unavailable`) and not a failure inside the
+runner. Running a provider manually inside an `hc` terminal does not adopt that terminal.
+Session metadata records `terminal.herdrCore = { sessionName, socketPath, terminalId }`, and
+`happier attach` runs `hc attach <terminalId>` against the recorded socket.
+
 Herdr-specific transport lives in `integrations/herdr`. In current development source, the socket client maps
 Windows marker endpoints to Herdr's namespaced pipe address and preserves already-qualified pipe
 names regardless of prefix casing. This transport correction does not enable Windows direct terminal
@@ -1713,7 +1811,9 @@ the panes rather than creating separate Herdr servers.
 Claude unified reuses the existing composer parser and prompt-submission verifier;
 successful terminal writes are not provider acceptance acknowledgements.
 The development parser recognizes Claude's bordered `↑ N more` composer viewport
-when a small terminal hides the prompt marker. Submission verifies the visible
+when a small terminal hides the prompt marker. The parser accepts labels such as the
+session name or `↓ N more` in the horizontal rules. A scrolled viewport requires an
+`↑ N more` label delimited by rule glyphs in its top row. Submission verifies the visible
 prompt text through that same parser, without requiring a terminal attachment or
 resize; an unrelated visible draft remains protected.
 In development source, normal and shell prompts share one active-input selection and
@@ -1839,7 +1939,10 @@ local custody still refuses a changed target; transport failures remain retryabl
 
 On Linux, new daemon-spawned runners use a systemd user scope when the provisioned
 `happier-jobs.slice` policy is available. Otherwise the runner launches directly
-and inherits the launching process's cgroup. The installed daemon service uses
+and inherits the launching process's cgroup. The scope sets `OOMPolicy=continue`:
+when the kernel OOM-kills one process inside it, such as a tool command, only that
+process fails and the runner and its agent keep running. With systemd's default
+`stop`, one such kill stopped the whole Session. The installed daemon service uses
 `KillMode=process` so direct children can survive a daemon restart. Reattachment
 tracks existing sessions in their current cgroups.
 
@@ -1893,6 +1996,14 @@ be verified requires reopening the original server; live custom sockets remain
 attachable. There is no parallel Herdr session synchronization service.
 
 ## Daemon architecture
+
+In current 0.2 development source, the daemon checks the version stamp beside the
+packaged JavaScript entrypoint selected by its launcher. The CLI build stamps the
+version from the compiler input, so editing the checkout's package metadata
+alone does not trigger a restart. If the selected build has no readable stamp,
+the daemon keeps its running version for the comparison. A replacement daemon
+reports its own loaded CLI version during startup, which the incumbent verifies
+before handing off.
 
 In current 0.2 development source, Windows process inspection in
 `apps/cli/src/daemon/doctor.ts` awaits PowerShell/CIM asynchronously for both
@@ -2034,6 +2145,13 @@ not authorize marker deletion. Failed terminal-exit staging retains tracking and
 marker evidence. Visible-console startup reports the early exit immediately;
 the tracked exit owner completes retirement separately and logs cleanup failure
 without discarding the remaining custody evidence.
+
+In current development, routine `writeSessionMarker` refreshes preserve the existing
+marker’s `activeTurnId` for the same Session under the marker mutation lock.
+`updateSessionMarkerActiveTurn` owns lifecycle changes to that field. A delayed
+metadata webhook therefore cannot resurrect a completed turn or erase an active
+one before daemon reattachment; the webhook does not copy volatile turn state.
+The marker format and restart-admission rules are unchanged.
 
 Development startup recovery uses `daemonProcessScopeIdentity.ts` to keep runners
 within their owning Happier home and daemon lifecycle. Markerless recovery requires
@@ -2569,6 +2687,22 @@ Sessions can be started by:
 - Remote requests over RPC (from mobile/web via machine connection).
 
 Daemon session spawning uses `registerCommonHandlers` to expose a controlled RPC surface (shell commands, file operations, search/diff helpers).
+
+In development source, the runner reuses the same Pending request body when the
+daemon-carried first prompt has an ambiguous HTTP acknowledgement. The same
+handoff id and content also reproduce the encrypted body on a later commit in
+that session. `HAPPIER_FIRST_INPUT_ADMISSION_BUDGET_MS` sets the total retry
+budget in the runner environment and defaults to 180,000 ms. Each attempt can
+wait up to 60 seconds for the Pending route to complete its transaction retries
+and publish the result. Online runners can report their session and register
+Stop before waiting for admission. On reconnect, Codex and Gemini expose Stop
+on the new session. Stopping first-input admission leaves the runner active and
+lets it finish reconnect startup. A prompt already stored remains under server
+custody. Runner shutdown cancels outstanding admission and skips deferred
+reconnect startup. An empty legacy success response lets startup proceed with
+write confirmation unavailable.
+The handoff is process-local and is dropped on respawn. A re-enqueue against an
+older row sealed with a random nonce can still return a conflict.
 
 In development builds, the regular daemon runner inherits the daemon's D-Bus session address and the tmux runner carries it in its essential window environment. Claude's Agent SDK and unified-terminal launches both use `buildClaudeSubprocessEnv`, which preserves that address. `resolveSpawnChildEnvironment` takes named defaults from the daemon's `HAPPIER_SESSION_FORWARD_ENV` setting and uses the existing explicit environment handoff so the same values reach hosted runners and filtered provider launches. Profile and session values take precedence. Selected values stay in the process launch environment.
 

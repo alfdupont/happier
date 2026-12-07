@@ -21,7 +21,9 @@ export const AGENTS_CORE = {
         connectedServices: {
             supportedServiceIds: ['claude-subscription', 'anthropic'],
             quotaResetServiceIds: ['claude-subscription'],
+            accountUsageReads: [{ serviceId: 'claude-subscription', defaultEnabled: true, confirmBeforeEnabling: false }],
             sessionAuthSwitch: {
+                accountSwitchTiming: 'mid_turn',
                 continuityMode: 'restart_same_home',
                 supportedTransitions: ['same_connected_group'],
                 providerStateSharingRequired: {
@@ -82,7 +84,9 @@ export const AGENTS_CORE = {
         connectedServices: {
             supportedServiceIds: ['openai-codex', 'openai'],
             quotaResetServiceIds: ['openai-codex'],
+            accountUsageReads: [{ serviceId: 'openai-codex', defaultEnabled: true, confirmBeforeEnabling: false }],
             sessionAuthSwitch: {
+                accountSwitchTiming: 'mid_turn',
                 continuityMode: 'restart_shared_state_required',
                 supportedTransitions: ['same_connected_group'],
                 providerStateSharingRequired: {
@@ -226,6 +230,7 @@ export const AGENTS_CORE = {
         cloudConnect: { vendorKey: 'gemini', status: 'wired' },
         connectedServices: {
             supportedServiceIds: ['gemini'],
+            accountUsageReads: [{ serviceId: 'gemini', defaultEnabled: false, confirmBeforeEnabling: true }],
             sessionAuthSwitch: {
                 continuityMode: 'restart_same_home',
                 supportedTransitions: ['native_to_connected', 'connected_to_connected', 'same_connected_group'],
@@ -563,6 +568,10 @@ export const AGENTS_CORE = {
         cloudConnect: { vendorKey: 'antigravity', status: 'wired' },
         connectedServices: {
             supportedServiceIds: ['antigravity'],
+            accountUsageReads: [{
+                serviceId: 'antigravity', defaultEnabled: false, confirmBeforeEnabling: true,
+                learnMoreUrl: 'https://antigravity.google/docs/faq',
+            }],
             sessionAuthSwitch: {
                 continuityMode: 'restart_shared_state_required',
                 supportedTransitions: ['same_connected_group'],
@@ -586,7 +595,7 @@ export const AGENTS_CORE = {
             },
         },
         resume: { vendorResume: 'supported', vendorResumeIdField: 'agySessionId' },
-        // The managed ACP server owns an opaque provider session id, but Happier does not
+        // The ACP server owns an opaque provider session id, but Happier does not
         // read an Agy-native transcript store directly.
         sessionStorage: { direct: false, persisted: true },
         sessionCapabilities: {
@@ -597,12 +606,18 @@ export const AGENTS_CORE = {
         },
         handoff: { vendorStateTransfer: 'unsupported' },
         // Interactive `agy` stays the system-first terminal/local-control surface.
-        // The managed `agy_acp_server` ACP transport never shares session identity with it
-        // until a real create → list/load round trip proves equivalence.
+        // `agy acp` sessions never share session identity with it until a real
+        // create → list/load round trip proves equivalence.
         localControl: { supported: true, topology: 'exclusive', attachStrategy: 'tmux' },
+        // agy acp steers a running turn when another session/prompt arrives (CLI 1.5.0 notes; verified on 1.5.18).
+        runtimeInput: {
+            inFlightSteerSupported: true,
+            terminalPromptInjectionSupported: false,
+        },
         tools: { delivery: 'native_mcp', support: 'supported' },
         media: {
-            acceptsImageInput: 'experimental',
+            // agy 1.5.18 advertises promptCapabilities.image and answered a live PNG prompt correctly.
+            acceptsImageInput: 'supported',
             emitsSessionMedia: GENERIC_SESSION_MEDIA_OUTPUT,
             nativeImageGeneration: NO_NATIVE_IMAGE_GENERATION,
         },

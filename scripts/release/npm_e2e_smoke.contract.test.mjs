@@ -452,6 +452,8 @@ test('npm-e2e-smoke local relay upgrade builds the explicit local-source relay i
     /FROM relay-server-runtime-base AS relay-server-local-source/,
     'expected the source-backed local relay target to use the slim runtime base',
   );
+  const runtimeBase = dockerfileRaw.split(/^FROM /m).find(stage => stage.split('\n', 1)[0].endsWith(' AS relay-server-runtime-base'));
+  assert.match(runtimeBase ?? '', /apt-get install [^\n]*\bopenssl\b/, 'the local relay needs the OpenSSL executable for wallet pass signing');
   assert.match(
     dockerfileRaw,
     /COPY --from=relay-server-runtime-deps --chown=node:node \/repo \/repo[\s\S]+COPY --from=relay-server-runtime-source --chown=node:node \/repo\/apps\/server \/repo\/apps\/server/,

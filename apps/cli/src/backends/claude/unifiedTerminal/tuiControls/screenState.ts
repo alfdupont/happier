@@ -181,7 +181,8 @@ const FOCUSED_UNINDEXED_SELECTION_LINE = new RegExp(
   `^[^\\S\\n]*${SELECTION_FOCUS_GLYPH_SOURCE}[^\\S\\n]+(?!\\d+\\.|[◯◉○●◐◑])(.+?)[^\\S\\n]*$`,
   'u',
 );
-const SELECTION_CONFIRM_HINT = /enter to confirm[^\n]*esc to cancel/i;
+// External CLAUDE.md import consent labels the same chooser action "Esc to disable".
+const SELECTION_CONFIRM_HINT = /enter to confirm[^\n]*esc to (?:cancel|disable)\b/i;
 // Claude Code 2.1.280 live capture: the automatic wait is a footer, not a numbered chooser.
 const USAGE_LIMIT_WAIT_FOOTER = /(?:^|\n)[^\S\n]*continuing automatically[^\n]*\besc to cancel\b/i;
 // Rewind is a sparse message selector: `(current)` can be the only visible focused row.
@@ -194,10 +195,12 @@ const PERMISSION_PROMPT = /do you want to proceed\?/i;
 const PERMISSION_EDITOR = /\bpermission rules\b/i;
 const PERMISSION_EDITOR_HEADER = /\brecently denied\b[^\n]*\bdeny\b/i;
 const TRUST_FOLDER_PROMPT = /(?:do you trust the files in this folder\?|quick safety check:\s*is this a project you created or one you trust\?)/i;
-const TRUST_FOLDER_NUMBERED_CHOICES = new RegExp(
-  `(?:^|\\n)[^\\S\\n]*${OPTIONAL_SELECTION_FOCUS_PREFIX_SOURCE}1\\.[^\\S\\n]+Yes, I trust this folder[^\\S\\n]*(?:\\n)[^\\S\\n]*${OPTIONAL_SELECTION_FOCUS_PREFIX_SOURCE}2\\.[^\\S\\n]+No, exit[^\\S\\n]*(?:$|\\n)`,
-  'iu',
-);
+const SECURITY_NOTES_HEADING = /^[^\S\n]*Security notes:[^\S\n]*$/imu;
+const SECURITY_NOTES_CONTINUATION = /(?:^|\n)[^\S\n]*Press Enter to continue(?:…|\.{3})?\s*$/iu;
+export const CLAUDE_WORKSPACE_TRUST_LABELS = {
+  accept: /^yes, (?:i trust this folder|proceed)$/iu,
+  reject: /^no, exit$/iu,
+};
 const WORK_PROMPT = /what would you like to work on\?/i;
 
 const ACCEPT_EDITS_MARKER = /\baccept edits on\b/i;
@@ -212,18 +215,19 @@ const EFFORT_CONFIRMATION = /set (?:reasoning )?effort (?:level )?to\s+([a-z]+)\
 const EFFORT_KEPT_NOTICE = /kept effort level as\s+([a-z]+)\b/gim;
 const EFFORT_STATUS_LINE = /\beffort:\s*([a-z]+)\b/im;
 
-// Input prompt line: `>`, `›` (U+203A), `❯` (U+276F), or the shell-mode `!`, followed by
-// optional content (inside an optional box border). The negative lookahead excludes menu-selection
-// lines (`❯ 1. Yes`) — the same `❯` glyph marks dialog choices — so a dialog never reads as an
-// interactive composer (fail-closed: an ambiguous numbered line is treated as not-a-composer).
-// Shell recognition needs its following footer so the hint cannot match itself. Both prompt kinds
-// participate in the SAME last-input selection: an old shell capture cannot outrank a newer normal
-// draft, and an old normal composer cannot make the active shell prompt ready for ordinary input.
-const COMPOSER_LINE = /(?:^|\n)[^\S\n]*(?:[│|][^\S\n]*)?((?:>|›|❯)(?![^\S\n]*(?:\d+\.|[◯◉○●◐◑]))|!(?=[\s\S]*\n[^\S\n]*! for shell mode(?:\s|$)))[^\S\n]*(.*?)[^\S\n]*(?:[│|][^\S\n]*)?(?:\n|$)/;
-// A scrolled native composer replaces its hidden prompt row with an overflow border.
-// Require the complete bordered, indented viewport; arbitrary transcript tails are not input.
-// Leave the next row's delimiter unconsumed so a newer prompt starts outside this match.
-const SCROLLED_COMPOSER = /(?:^|\n)─+[^\S\n]+↑[^\S\n]+[1-9]\d*[^\S\n]+more[^\S\n]+─+\n((?:(?:[^\S\n][^\n]*)?\n)+)─+(?=\n|$)/;
+// Match input candidates in screen order. Radio options are never drafts. Numbered
+// candidates need the surrounding composer rules because they share the chooser glyph.
+const COMPOSER_LINE = /^[^\S\n]*(?:[│|][^\S\n]*)?((?:>|›|❯)(?![^\S\n]*[◯◉○●◐◑])|!(?=[\s\S]*\n[^\S\n]*! for shell mode(?:\s|$)))[^\S\n]*(.*?)[^\S\n]*(?:[│|][^\S\n]*)?(?:\n|$)/m;
+const NUMBERED_COMPOSER_CONTENT = /^\d+\./u;
+// Native horizontal rules can carry labels between runs of rule glyphs. Closing rules
+// are at column zero so an indented separator in the draft remains draft text.
+const HORIZONTAL_COMPOSER_RULE = /[─━]+(?:[^\S\n]+\S[^\n]*?[^\S\n]+[─━]+)?/u;
+// The complete upward-overflow label distinguishes a scrolled composer from other
+// labelled rules. Leave the next row's delimiter available for composer ordering.
+const SCROLLED_COMPOSER = new RegExp(
+  String.raw`(?:^|\n)(?=[^\n]*[─━][^\S\n]+↑[^\S\n]+[1-9]\d*[^\S\n]+more[^\S\n]+[─━])${HORIZONTAL_COMPOSER_RULE.source}\n(?<draft>(?:(?:[^\S\n][^\n]*)?\n)+)${HORIZONTAL_COMPOSER_RULE.source}(?=\n|$)`,
+  'dgu',
+);
 const SLASH_SUGGESTION_LINE = /(?:^|\n)[^\S\n]*\/[a-z][a-z0-9-]*\b/i;
 // Agents/selection panel (live capture 2026-06-12 11:50, runner pid 58731): the selector header
 // renders `↑/↓ to select` and the focus cursor renders as `❯ ◯ <agent-type> <title>` rows. The
@@ -249,9 +253,11 @@ function lineIndexAt(text: string, index: number): number {
   return line;
 }
 
-// Composer-box bottom border / horizontal rule. Require a horizontal/corner glyph: whitespace-only
-// rows and vertical-only box rows can be intentional blank paragraphs inside the composer.
-const COMPOSER_BORDER_LINE = /^[\s─━—╰╯╭╮│|]*[─━—╰╯╭╮][\s─━—╰╯╭╮│|]*$/;
+// Blank or vertical-only rows can be intentional paragraphs.
+const COMPOSER_BORDER_LINE = new RegExp(
+  String.raw`^(?:${HORIZONTAL_COMPOSER_RULE.source}|[\s─━—╰╯╭╮│|]*[─━—╰╯╭╮][\s─━—╰╯╭╮│|]*)$`,
+  'u',
+);
 // Status glyphs that can follow the composer when no border is rendered (fail-closed stop set).
 const COMPOSER_CONTINUATION_STOP = /^[\s]*(?:[⏵←⏺✻✶·]|⚠)/;
 
@@ -262,14 +268,23 @@ const COMPOSER_CONTINUATION_STOP = /^[\s]*(?:[⏵←⏺✻✶·]|⚠)/;
  * exact-match the own-text registry. Continuation = indented, non-border, non-status lines
  * between the composer line and the box bottom border.
  */
-function readComposerContinuationLines(text: string, afterIndex: number): string[] {
+type ComposerContinuation = Readonly<{ lines: string[]; closingRuleIndex: number | null }>;
+
+function readComposerContinuation(text: string, afterIndex: number): ComposerContinuation {
   const rest = text.slice(afterIndex);
   const lines = rest.length === 0 ? [] : rest.split('\n');
   const continuation: string[] = [];
+  let closingRuleIndex: number | null = null;
+  let nextLineIndex = afterIndex;
   for (const rawLine of lines) {
+    const lineIndex = nextLineIndex;
+    nextLineIndex += rawLine.length + 1;
     // Strip box border verticals so `│   wrapped text   │` reads as an indented line.
     const line = rawLine.replace(/^[^\S\n]*[│|]/, '').replace(/[│|][^\S\n]*$/, '');
-    if (COMPOSER_BORDER_LINE.test(line)) break;
+    if (COMPOSER_BORDER_LINE.test(line)) {
+      closingRuleIndex = lineIndex;
+      break;
+    }
     if (COMPOSER_CONTINUATION_STOP.test(line)) break;
     const trimmed = line.trim();
     if (trimmed.length === 0) {
@@ -280,7 +295,55 @@ function readComposerContinuationLines(text: string, afterIndex: number): string
     continuation.push(trimmed);
   }
   while (continuation.at(-1) === '') continuation.pop();
-  return continuation;
+  return { lines: continuation, closingRuleIndex };
+}
+
+function hasComposerLeadingBorder(text: string, match: RegExpExecArray): boolean {
+  if (match.index === 0) return false;
+  const previousLineEnd = match.index - 1;
+  const previousLineStart = text.lastIndexOf('\n', previousLineEnd - 1) + 1;
+  const previousLine = text.slice(previousLineStart, previousLineEnd);
+  return COMPOSER_BORDER_LINE.test(previousLine.trimStart());
+}
+
+type ComposerMatch = Readonly<{ line: RegExpExecArray; framedContinuation: ComposerContinuation | null }>;
+
+type ComposerDraftRange = readonly [start: number, end: number];
+
+function readComposerFrames(text: string): { latest: ComposerMatch | null; draftRanges: ComposerDraftRange[] } {
+  let latest: ComposerMatch | null = null;
+  const draftRanges: ComposerDraftRange[] = [];
+  for (const line of text.matchAll(new RegExp(COMPOSER_LINE.source, 'gm'))) {
+    // A verified composer frame owns its indented rows, even if a draft quotes a prompt or option.
+    if ((latest?.framedContinuation?.closingRuleIndex ?? 0) > line.index) continue;
+
+    const isMessageComposer = line[1] !== '!';
+    const framedContinuation = isMessageComposer && hasComposerLeadingBorder(text, line)
+      ? readComposerContinuation(text, line.index + line[0].length)
+      : null;
+    const closingRuleIndex = framedContinuation?.closingRuleIndex;
+    const isNumberedDraft = isMessageComposer && NUMBERED_COMPOSER_CONTENT.test(line[2] ?? '');
+    if (closingRuleIndex != null && (isNumberedDraft || framedContinuation?.lines.length)) {
+      draftRanges.push([line.index, closingRuleIndex]);
+    }
+    if (isNumberedDraft && (closingRuleIndex == null || NUMBERED_SELECTION_OPTION.test(text.slice(closingRuleIndex)))) {
+      continue;
+    }
+    latest = { line, framedContinuation };
+  }
+  return { latest, draftRanges };
+}
+
+function blankDraftRows(text: string, ranges: ComposerDraftRange[]): string {
+  let selectionText = '';
+  let previousEnd = 0;
+  for (const [start, end] of ranges.sort(([left], [right]) => left - right)) {
+    if (end <= previousEnd) continue;
+    selectionText += text.slice(previousEnd, start);
+    selectionText += text.slice(Math.max(previousEnd, start), end).replace(/[^\n]+/g, '');
+    previousEnd = end;
+  }
+  return selectionText + text.slice(previousEnd);
 }
 
 function readComposerContentStartColumn(line: string): number | null {
@@ -442,14 +505,15 @@ function cursorProvesPlainPlaceholder(params: Readonly<{
 function readComposerState(
   text: string,
   rawText: string,
-  match: RegExpExecArray | null,
+  composer: ComposerMatch | null,
   context?: ClaudeScreenParseContext | undefined,
 ): Readonly<{ content: string | null; shellContent: string | null; cursorRelation: ClaudeScreenState['composerCursorRelation'] }> {
   // Executed prompts echo as `❯ <prompt>` transcript rows (live capture 2026-06-11); the REAL
   // composer is the LAST composer-shaped line on screen (the input box renders at the bottom).
-  if (!match) return { content: null, shellContent: null, cursorRelation: null };
+  if (!composer) return { content: null, shellContent: null, cursorRelation: null };
+  const { line: match, framedContinuation } = composer;
   const content = (match[2] ?? '').trim();
-  const continuation = readComposerContinuationLines(text, match.index + match[0].length);
+  const { lines: continuation } = framedContinuation ?? readComposerContinuation(text, match.index + match[0].length);
   if (match[1] === '!') {
     return {
       content: null,
@@ -458,7 +522,9 @@ function readComposerState(
     };
   }
   const cursorRelation = readCursorComposerRelation({ text, match, content, context });
-  if (content.length === 0) return { content, shellContent: null, cursorRelation };
+  if (content.length === 0 && framedContinuation?.closingRuleIndex == null) {
+    return { content, shellContent: null, cursorRelation };
+  }
   if (continuation.length === 0 && composerContentIsDimPlaceholder(rawText, content, cursorRelation)) {
     return { content: '', shellContent: null, cursorRelation };
   }
@@ -477,9 +543,10 @@ function readScrolledComposerState(
   match: RegExpExecArray,
   context?: ClaudeScreenParseContext | undefined,
 ): ReturnType<typeof readComposerState> {
-  const content = (match[1] ?? '').split('\n').map((line) => line.trim()).join('\n').trim();
-  const headerLine = lineIndexAt(text, match.index + match[0].indexOf('─'));
-  const footerLine = headerLine + (match[1] ?? '').split('\n').length;
+  const rows = (match.groups?.draft ?? '').split('\n');
+  const content = rows.map((line) => line.trim()).join('\n').trim();
+  const headerLine = lineIndexAt(text, match.index + (match[0].startsWith('\n') ? 1 : 0));
+  const footerLine = headerLine + rows.length;
   const cursor = context?.cursor;
   const shellMode = /(?:^|\n)[^\S\n]*! for shell mode(?:\s|$)/.test(text.slice(match.index + match[0].length));
   return {
@@ -599,6 +666,20 @@ function resolveVisibleEffort(text: string): string | null {
   return status?.[1] ? status[1].trim().toLowerCase() : null;
 }
 
+function isWorkspaceTrustSelection(options: readonly Readonly<{ label: string }>[]): boolean {
+  return options.length === 2
+    && options.some(({ label }) => CLAUDE_WORKSPACE_TRUST_LABELS.accept.test(label))
+    && options.some(({ label }) => CLAUDE_WORKSPACE_TRUST_LABELS.reject.test(label));
+}
+
+function isClippedWorkspaceTrustSelection(text: string): boolean {
+  if (!SELECTION_CONFIRM_HINT.test(text)) return false;
+  const rows = text.split('\n').map((line) => line.trim()).filter(Boolean);
+  if (rows.length !== 2 || !SELECTION_CONFIRM_HINT.test(rows[1]!)) return false;
+  const label = FOCUSED_UNINDEXED_SELECTION_LINE.exec(rows[0]!)?.[1];
+  return label !== undefined && Object.values(CLAUDE_WORKSPACE_TRUST_LABELS).some((matcher) => matcher.test(label));
+}
+
 function resolveGenericNumberedDialog(
   text: string,
   minimumOptionCount = 2,
@@ -642,7 +723,7 @@ function resolveGenericNumberedDialog(
     .map((line) => line.trim())
     .filter(Boolean)
     .slice(-3);
-  if (context.length === 0 || context.some((line) => line.length > 160)) return null;
+  if ((context.length === 0 && !isWorkspaceTrustSelection(block)) || context.some((line) => line.length > 160)) return null;
   const signature = JSON.stringify({
     context,
     options: block.map((candidate) => ({ number: candidate.number, label: candidate.label })),
@@ -697,7 +778,6 @@ function resolveFocusedSelectionBlock(text: string): FocusedSelectionBlock | nul
   while (end + 1 < lines.length && (lines[end + 1] ?? '').trim().length > 0) end += 1;
   const block = lines.slice(start, end + 1);
   if (block.length < 2 || block.length > 9) return null;
-  if (!SELECTION_CONFIRM_HINT.test(text) && !isFooterlessChooserBlock(lines, start, end, focusedIndex)) return null;
   const options = block.map((line, index) => {
     const focused = start + index === focusedIndex;
     return {
@@ -710,6 +790,11 @@ function resolveFocusedSelectionBlock(text: string): FocusedSelectionBlock | nul
   if (options.some((option) => option.label.length < 1 || option.label.length > 120)) return null;
   const normalizedLabels = options.map((option) => option.label.toLocaleLowerCase());
   if (new Set(normalizedLabels).size !== normalizedLabels.length) return null;
+  // A cropped trust chooser can lose its heading and footer. Only its exact pair of choices
+  // can identify that chooser when focus is on either row and no newer prompt is visible.
+  const croppedTrust = isWorkspaceTrustSelection(options)
+    && !lines.slice(end + 1).some((line) => FOCUSED_SELECTION_LINE.test(line) || COMPOSER_LINE.test(line));
+  if (!SELECTION_CONFIRM_HINT.test(text) && !croppedTrust && !isFooterlessChooserBlock(lines, start, end, focusedIndex)) return null;
   return { start, options };
 }
 
@@ -751,8 +836,23 @@ function resolveDialogSelectionPresentation(
 export function parseClaudeScreenState(rawText: string, context?: ClaudeScreenParseContext): ClaudeScreenState {
   const text = normalizeCapturedScreen(rawText);
   const visibleTail = tailLines(text, 30);
-  const numberedDialogCandidate = resolveGenericNumberedDialog(visibleTail, 1);
-  const selectionCandidate = resolveDialogSelectionPresentation(visibleTail, numberedDialogCandidate);
+  const { latest: composer, draftRanges } = readComposerFrames(text);
+  const lastComposerMatch = composer?.line ?? null;
+  let scrolledMatch: RegExpExecArray | null = null;
+  for (const match of text.matchAll(SCROLLED_COMPOSER)) {
+    scrolledMatch = match;
+    const draftRange = match.indices?.groups?.draft;
+    if (draftRange) draftRanges.push(draftRange);
+  }
+  const activeScrolledMatch = scrolledMatch
+    && (!lastComposerMatch || lastComposerMatch.index < scrolledMatch.index + scrolledMatch[0].length)
+    ? scrolledMatch
+    : null;
+  // Keep earlier draft rows out of chooser parsing too, while preserving screen line positions.
+  const selectionText = blankDraftRows(text, draftRanges);
+  const selectionTail = selectionText === text ? visibleTail : tailLines(selectionText, 30);
+  const numberedDialogCandidate = resolveGenericNumberedDialog(selectionTail, 1);
+  const selectionCandidate = resolveDialogSelectionPresentation(selectionTail, numberedDialogCandidate);
   const usageLimitSemanticMatch = USAGE_LIMIT_DIALOG_HEADING.test(visibleTail)
     && selectionCandidate !== null
     && (
@@ -768,15 +868,9 @@ export function parseClaudeScreenState(rawText: string, context?: ClaudeScreenPa
     : null;
   const visibleNumberedDialog = numberedDialog?.dialog ?? null;
   const visibleDialogSelection = numberedDialogCandidate && !numberedDialog
-    ? resolveDialogSelectionPresentation(visibleTail, null)
+    ? resolveDialogSelectionPresentation(selectionTail, null)
     : selectionCandidate;
   const rewindSelectionVisible = REWIND_SELECTION.test(visibleTail);
-  const lastComposerMatch = lastMatch(new RegExp(COMPOSER_LINE.source, `${COMPOSER_LINE.flags}g`), text);
-  const scrolledMatch = lastMatch(new RegExp(SCROLLED_COMPOSER.source, 'g'), text);
-  const activeScrolledMatch = scrolledMatch
-    && (!lastComposerMatch || lastComposerMatch.index < scrolledMatch.index + scrolledMatch[0].length)
-    ? scrolledMatch
-    : null;
   // A notice above the current composer belongs to transcript history, not the active footer.
   const currentFooter = activeScrolledMatch
     ? text.slice(activeScrolledMatch.index + activeScrolledMatch[0].length)
@@ -795,7 +889,9 @@ export function parseClaudeScreenState(rawText: string, context?: ClaudeScreenPa
   const effortChangeDialogTarget = effortChangeDialogVisible
     ? ((EFFORT_CHANGE_DIALOG_TARGET.exec(text)?.[1] ?? EFFORT_DEFAULT_NUDGE_DIALOG.exec(text)?.[1])?.toLowerCase() ?? null)
     : null;
-  const trustFolderPromptVisible = TRUST_FOLDER_PROMPT.test(text) || TRUST_FOLDER_NUMBERED_CHOICES.test(text);
+  const trustFolderPromptVisible = TRUST_FOLDER_PROMPT.test(selectionTail)
+    || isWorkspaceTrustSelection(visibleDialogSelection?.options ?? [])
+    || (visibleDialogSelection === null && isClippedWorkspaceTrustSelection(selectionTail));
   const permissionPromptVisible = !trustFolderPromptVisible
     && (PERMISSION_PROMPT.test(text) || parseClaudeNativePermissionScreen(text) !== null);
   const permissionEditorOpen = PERMISSION_EDITOR.test(text) || PERMISSION_EDITOR_HEADER.test(text);
@@ -809,7 +905,7 @@ export function parseClaudeScreenState(rawText: string, context?: ClaudeScreenPa
     ? { content: null, shellContent: null, cursorRelation: null }
     : activeScrolledMatch
       ? readScrolledComposerState(text, activeScrolledMatch, context)
-      : readComposerState(text, rawText, lastComposerMatch, context);
+      : readComposerState(text, rawText, composer, context);
   const composerContent = composerState.content;
   const hasComposer = composerContent !== null;
   // A host cursor on the parsed composer is direct evidence that the composer, not an older
@@ -824,8 +920,11 @@ export function parseClaudeScreenState(rawText: string, context?: ClaudeScreenPa
     && visibleDialogSelection?.kind !== 'focused';
 
   const nativeQuestionPresentation = parseClaudeNativeQuestionScreen(text);
+  // Claude's first-run security page has a continuation footer rather than selectable rows.
+  const securityNotesVisible = SECURITY_NOTES_HEADING.test(selectionTail)
+    && SECURITY_NOTES_CONTINUATION.test(selectionTail);
   const unrecognizedConfirmationDialogVisible =
-    (NUMBERED_SELECTION_OPTION.test(text) || visibleDialogSelection?.kind === 'focused')
+    (securityNotesVisible || NUMBERED_SELECTION_OPTION.test(selectionText) || visibleDialogSelection?.kind === 'focused')
     && !activeComposerOwnsInput
     && !switchModelDialogVisible
     && !usageLimitDialogVisible
@@ -836,8 +935,8 @@ export function parseClaudeScreenState(rawText: string, context?: ClaudeScreenPa
     && !permissionPromptVisible
     && !permissionEditorOpen
     && nativeQuestionPresentation === null;
-  const genericNumberedDialog = unrecognizedConfirmationDialogVisible
-    ? resolveGenericSelectionDialog(visibleTail, visibleNumberedDialog, visibleDialogSelection)
+  const genericNumberedDialog = unrecognizedConfirmationDialogVisible && !securityNotesVisible
+    ? resolveGenericSelectionDialog(selectionTail, visibleNumberedDialog, visibleDialogSelection)
     : null;
 
   const anyDialog =
@@ -904,7 +1003,7 @@ function hasClaudeInteractiveComposer(state: ClaudeScreenState): boolean {
   return state.inputBoxInteractive && hasCapturedClaudeComposer(state);
 }
 
-function hasBlockingOverlay(state: ClaudeScreenState): boolean {
+function hasBlockingOverlay(state: ClaudeScreenState, allowDraft = false): boolean {
   return (
     state.generating
     || state.slashPickerOpen
@@ -920,7 +1019,7 @@ function hasBlockingOverlay(state: ClaudeScreenState): boolean {
     || state.unrecognizedConfirmationDialogVisible
     || state.nativeQuestionPresentation !== null
     || state.queuedMessageBannerVisible
-    || state.userDraftPresent
+    || (!allowDraft && state.userDraftPresent)
     || state.selectionListVisible
   );
 }
@@ -936,6 +1035,16 @@ function hasBlockingOverlay(state: ClaudeScreenState): boolean {
  */
 export function isClaudeScreenReadyForInput(state: ClaudeScreenState): boolean {
   return hasClaudeInteractiveComposer(state) && !hasBlockingOverlay(state);
+}
+
+/** Claude can rewind before first output without writing an interruption record. */
+export function isClaudeScreenShowingRewoundPrompt(state: ClaudeScreenState, submittedPrompt: string): boolean {
+  return state.userDraftPresent
+    && state.composerCursorRelation !== null
+    && state.composerContent === submittedPrompt
+    && hasClaudeInteractiveComposer(state)
+    && !hasBlockingOverlay(state, true)
+    && !state.usageLimitWaitVisible;
 }
 
 /** Safe to type `/model` / `/effort` and submit only on a clean, interactive composer. */

@@ -44,15 +44,13 @@ mismatch is pending; offline matching results are last confirmed. Missing or
 malformed reports never imply success. Local administrative file declarations
 produce a may-override warning; remote/MDM source selection remains vendor-owned.
 
-The existing launch `--settings` merger protects only a proven shared physical
-`projects` store when native Claude has an explicit longer configured period.
-The native configuration marker is produced by the configuration materializer
-and carried in its environment. Isolated stores and explicit shorter policies
-are not replaced by a global maximum. A launch using the same physical settings
-file as native Claude retains its explicit launch-setting precedence. Local,
-unified-terminal, Agent SDK, legacy SDK and catalog probes use this same merger
-and their effective child environment.
-No second settings argument or independent retention engine is introduced.
+When separate settings files point to the same physical `projects` store, the
+launch `--settings` merger raises shorter launch periods to the longest period
+configured in either file. The configuration materializer passes the native
+configuration marker in the child environment. Launches using the native
+settings file or a separate transcript store retain their explicit launch
+settings precedence. Local, unified-terminal, Agent SDK, legacy SDK and catalog
+probes use this same merger and their effective child environment.
 
 ## Runtime surfaces
 
@@ -61,7 +59,7 @@ No second settings argument or independent retention engine is introduced.
 | Remote Agent SDK path (default remote runtime) | `supported` | `apps/cli/src/backends/claude/remote/claudeRemoteDispatch.ts`, `apps/cli/src/backends/claude/remote/claudeRemoteAgentSdk.ts`, `apps/cli/src/backends/claude/claudeRemoteLauncher.ts`, `apps/cli/src/backends/claude/remote/sessionStartPlan.ts`, `packages/agents/src/providerSettings/definitions/claudeRemote.ts` | Preferred remote path when `claudeRemoteAgentSdkEnabled === true`; supports setting-sources v2, partial streaming, slash-command capability publication, optional checkpoint capture, and advanced option allowlisting. | Make this the single remote runtime surface and remove the auth-error-only fallback contract from `claudeRemoteDispatch.ts`. |
 | Legacy remote shim | `legacy` | `apps/cli/src/backends/claude/claudeRemote.ts`, `apps/cli/src/backends/claude/sdk/query.ts`, `apps/cli/src/backends/claude/sdk/index.ts`, `apps/cli/src/backends/claude/sdk/stream.ts`, `apps/cli/src/backends/claude/remote/claudeRemoteDispatch.ts` | Older stream-json runner still works and is the remote fallback when Agent SDK startup fails with a Claude auth error before additional prompts are consumed. | Retire after Agent SDK reaches full parity for all remaining startup/session-info edge cases. |
 | Local interactive / attach path | `supported` | `apps/cli/src/backends/claude/runClaude.ts`, `apps/cli/src/backends/claude/claudeLocalLauncher.ts`, `apps/cli/src/backends/claude/claudeLocal.ts`, `apps/cli/src/backends/claude/session.ts`, `packages/agents/src/manifest.ts` | Canonical local path is Claude's own TUI; attach is tmux-oriented and exclusive-topology in metadata/UI contracts; `runClaude.ts` also has a fast-start attach path for terminal-local resumes. | Collapse local launch, attach, and fast-start attach behind one provider local-control descriptor instead of branching in `runClaude.ts`. |
-| Execution runs | `supported` | `apps/cli/src/backends/claude/executionRuns/executionRunBackendFactory.ts`, `apps/cli/src/backends/claude/sdkAgentBackend/ClaudeSdkAgentBackend.ts`, `apps/cli/src/backends/claude/executionRuns/resolveClaudeExecutionRunPermissionPolicy.ts`, `apps/cli/src/agent/executionRuns/registry/executionRunBackendRegistry.ts`, `apps/cli/src/capabilities/registry/toolExecutionRuns.ts` | Claude execution runs use a separate SDK-backed class and a temporary `settings.json`. Development source preserves the user's normal cache/data/state environment instead of allocating per-run XDG roots. | Converge user sessions and execution runs on one Claude runtime adapter so steering, capabilities, and checkpoint/sidechain behavior share the same plumbing. |
+| Execution runs | `supported` | `apps/cli/src/backends/claude/executionRuns/executionRunBackendFactory.ts`, `apps/cli/src/backends/claude/sdkAgentBackend/ClaudeSdkAgentBackend.ts`, `apps/cli/src/agent/executionRuns/policy/executionRunPermissionDecision.ts`, `apps/cli/src/agent/executionRuns/registry/executionRunBackendRegistry.ts`, `apps/cli/src/capabilities/registry/toolExecutionRuns.ts` | Claude execution runs use a separate SDK-backed class and a temporary `settings.json`. Development source preserves the user's normal cache/data/state environment instead of allocating per-run XDG roots. In 0.2 development, a policy denial refuses the tool and lets Claude continue the turn. An explicit abort interrupts it. Each prompt carries a uuid and settles only on the `result` whose `user_message_uuids` names it (`num_turns` counts model round trips per prompt and is not an ordinal). A settled answer stays open while background Agent tasks it launched are active or Claude has queued its own report turn; headless shells do not hold it. | Converge user sessions and execution runs on one Claude runtime adapter so steering, capabilities, and checkpoint/sidechain behavior share the same plumbing. |
 | Persisted Happier transcript ingestion | `supported` | `apps/cli/src/backends/claude/session.ts`, `apps/cli/src/backends/claude/claudeLocalLauncher.ts`, `apps/cli/src/backends/claude/claudeRemoteLauncher.ts`, `apps/cli/src/backends/claude/utils/sessionScanner.ts`, `apps/cli/src/backends/claude/utils/readClaudeSessionJsonlMessages.ts` | Local mode tails Claude JSONL files through `createSessionScanner`; remote mode forwards streamed SDK messages and still updates `claudeSessionId` / `claudeTranscriptPath` metadata when hooks reveal exact session info. | Normalize transcript provenance so local-scanned, remote-streamed, and imported history use one transcript-source envelope. |
 | Linked direct transcript source (`.claude/projects/...jsonl`) | `supported` | `apps/cli/src/backends/claude/session.ts`, `apps/cli/src/backends/claude/directSessions/listClaudeSessionCandidates.ts`, `apps/cli/src/backends/claude/directSessions/pageClaudeTranscript.ts`, `apps/cli/src/backends/claude/directSessions/readAfterClaudeTranscript.ts`, `apps/cli/src/backends/claude/directSessions/resolveClaudeDirectSessionFile.ts` | In 0.2 development, a fresh Direct launch publishes `directTranscriptPendingV1` so the session starts in the Direct tab. After transcript proof, the CLI replaces it with `directSessionV1` and publishes the Claude resume ID. Browse/tail reads provider-owned JSONL and supports backward paging plus forward tail-follow. | Replace `directSessionV1` and Claude-specific file cursors with a shared transcript-source contract used by browse, takeover, and handoff. |
 | Sidechains, subagents, and team inbox | `partial` | `apps/cli/src/backends/claude/remote/sidechains/claudeTaskOutputSidechainImporter.ts`, `apps/cli/src/backends/claude/remote/sidechains/claudeRemoteSubagentFileCollector.ts`, `apps/cli/src/backends/claude/remote/teamInbox/claudeRemoteTeamInboxBridge.ts`, `apps/cli/src/backends/claude/utils/teamInbox/claudeTeamInboxCollector.ts`, `apps/ui/sources/sync/domains/session/participants/providers/claude/deriveClaudeTeamParticipants.ts`, `apps/ui/sources/components/tools/renderers/workflow/SubAgentRunView.tsx` | Remote mode has dedicated collectors for `Task` / `Agent` JSONL sidechains and team-inbox messages; UI then reconstructs team state, shutdown pruning, and run previews from normalized tool calls plus imported sidechain messages. | Centralize Claude sidechain/team normalization so CLI collectors and UI participant derivation stop re-encoding the same lifecycle rules. |
@@ -296,6 +294,11 @@ The development-source Agent SDK and legacy remote runners also require exact
 native input acknowledgment before reporting acceptance. Their shared settlement
 owner and failed-startup replay retention are described in
 [Pending delivery](pending-delivery.md#ui-settlement-convergence-development).
+Before either remote runner sends an app prompt, the launcher records the
+submitted Claude UUID through the existing transcript consumption marker. A
+switch to local mode uses that identity to skip the prompt's native JSONL echo,
+including while the marker write is pending. A terminal prompt with the same
+text has its own UUID and remains eligible for import.
 
 In development source, Unified Terminal publishes its exact-host stop capability
 as soon as the attachment is persisted, before metadata publication or provider
@@ -317,15 +320,18 @@ runners retain foreground ownership and continue consuming provider output until
 the terminal result; they preserve intermediate output and error diagnostics.
 Results from older providers without this field retain their existing behavior.
 
-Development-source SDK and local permission hooks share
-`utils/buildClaudePermissionHookResponse.ts` for response serialization.
-`PermissionRequest` approvals include `updatedInput` only when the arguments
-actually change: Claude rechecks supplied replacement arguments against ask and
-deny rules before applying `updatedPermissions`. Echoing the original arguments
-can therefore refuse an approved operation and skip its saved allow rule.
-Genuine rewrites remain subject to Claude's checks; `PreToolUse` still carries
-the input needed for `AskUserQuestion` answers. Claude's Auto classifier remains
-the permission authority before a request reaches these hooks.
+In development source, the remote SDK and legacy stream-json runners use Claude's
+native permission callback for app approvals. Lifecycle hooks continue observing
+the session. Claude evaluates native modes, rules, and the Auto classifier before
+requesting host input. The remote permission handler can reuse an existing session
+grant only when Claude offers a matching reusable rule for the call. A request
+without that offer waits for its own answer.
+
+The local permission bridge uses `utils/buildClaudePermissionHookResponse.ts`.
+Its `PermissionRequest` approvals include `updatedInput` only for changed
+arguments, because Claude rechecks replacements before applying
+`updatedPermissions`. Its `PreToolUse` response can carry structured
+`AskUserQuestion` answers.
 
 In development source, `normalizeClaudeAskUserQuestionInputForPublication` owns
 Claude's implicit freeform answer across the SDK, hook bridge and native broker.
@@ -418,7 +424,7 @@ title content; failed writes remain pending for a later flush.
 
 ## Claude Code history attribution (development source)
 
-`claudeCodeIncludeInNativeHistory` is an additive, account-scoped boolean, default false, owned by `packages/agents/src/providerSettings/definitions/claudeRemote.ts`. The existing outgoing-message metadata owner carries it to the CLI; absent or malformed input cannot enable it. Existing clients and CLIs ignore the additive key.
+`claudeCodeIncludeInNativeHistory` is an account-scoped boolean owned by `packages/agents/src/providerSettings/definitions/claudeRemote.ts`. The outgoing-message metadata writer and the CLI launch path use the same resolver. Missing or malformed account settings use the default of true. A saved false overrides that default. Incoming messages with an omitted or malformed field preserve the session’s effective setting.
 
 `resolveClaudeSessionEnvOverlay` extends the existing Claude launch overlay with explicit `CLAUDE_CODE_ENTRYPOINT=happier` when enabled. Local, legacy remote, Agent SDK, unified terminal, execution runs, cached startup metadata probes, and non-persisted preflight probes consume that owner. Metadata probe cache fingerprints include explicit attribution; off preserves existing cache keys. `prepareClaudeSubprocessEnv` in `spawn/buildClaudeSubprocessEnv.ts` removes inherited nested-session markers and restores only an explicit child entrypoint overlay. Generic daemon-runner sanitation remains unchanged. Queue mode hashes include this launch-time choice; already-running Claude processes and existing JSONL are not rewritten.
 

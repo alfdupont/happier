@@ -35,6 +35,7 @@ import {
     type SessionListRowModelAdjacency,
 } from './buildSessionListRowModels';
 import { SessionListRow } from './SessionListRow';
+import { useLeavingSessionRowLabel } from '@/components/sessions/keepOrLetGo/leavingSessionsView';
 import type {
     SessionListRowPresentationSettings,
     SessionListRowSessionItem,
@@ -68,8 +69,10 @@ export type SessionListRowModelBoundaryProps = Readonly<{
         sourceRowId: string;
     }>) => SessionListRowMoveActionHandlers;
     getRowNativeContextMenuOpenChangeHandler: (sessionKey: string) => (next: boolean) => void;
-    getRowSetTagsHandler: (sessionKey: string) => (newTags: string[]) => void;
-    getRowTogglePinnedHandler: (sessionKey: string) => () => void;
+    /** Absent on surfaces whose rows cannot be tagged (the archived screen). */
+    getRowSetTagsHandler?: (sessionKey: string) => (newTags: string[]) => void;
+    /** Absent on surfaces whose rows cannot be pinned (the archived screen). */
+    getRowTogglePinnedHandler?: (sessionKey: string) => () => void;
     onSetSessionAppearance?: SessionItemProps['onSetSessionAppearance'];
     groupKey: string;
     item: SessionListRowSessionItem;
@@ -274,6 +277,9 @@ const SessionListRowModelBoundaryContent = React.memo(function SessionListRowMod
     }), [props.adjacency, props.item, settings, snapshot]);
 
     useSessionListRuntimeWake(rowModel.nextRuntimeFreshnessAtMs, props.dataActive);
+    // "Leaves 31 Dec" takes the subtitle slot for a session in the leaving batch: one lookup in the
+    // list's published leaving view, no per-row store read.
+    const leavingLabel = useLeavingSessionRowLabel(props.item.session.id, props.item.serverId);
 
     const sessionKey = rowModel.rowKey || null;
     const rowAttentionAnimationEnabled = props.rowStoreSubscriptionMode === 'all-rendered'
@@ -281,11 +287,10 @@ const SessionListRowModelBoundaryContent = React.memo(function SessionListRowMod
         || sessionKey === null
         || props.viewableSessionRowKeys.has(sessionKey)
         || props.prioritySessionRowKeys.has(sessionKey);
-    const supportsPin = Boolean(sessionKey);
-    const onTogglePinned = supportsPin && sessionKey
+    const onTogglePinned = sessionKey && props.getRowTogglePinnedHandler
         ? props.getRowTogglePinnedHandler(sessionKey)
         : null;
-    const onSetTags = sessionKey
+    const onSetTags = sessionKey && props.getRowSetTagsHandler
         ? props.getRowSetTagsHandler(sessionKey)
         : null;
     const isIos = Platform.OS === 'ios';
@@ -327,8 +332,8 @@ const SessionListRowModelBoundaryContent = React.memo(function SessionListRowMod
             overlayShared={props.overlayShared}
             rowModel={rowModel}
             session={rowModel.session}
-            subtitleOverride={rowModel.subtitle ?? null}
-            subtitleEllipsizeMode={rowModel.subtitleEllipsizeMode}
+            subtitleOverride={leavingLabel ?? rowModel.subtitle ?? null}
+            subtitleEllipsizeMode={leavingLabel ? 'tail' : rowModel.subtitleEllipsizeMode}
             serverId={rowModel.serverId ?? undefined}
             serverName={rowModel.serverName}
             currentUserId={rowModel.currentUserId}

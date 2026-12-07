@@ -11,7 +11,7 @@ const script = join(repo, 'scripts/pipeline/release/materialize-approved-release
 const releaseId = '2026-11-01.1';
 const notes = `# Changelog\n\n## Release ${releaseId} - 2026-11-01\n\n<!-- happier-release-note-projections:v1\n{"expo":{"message":"Approved update"}}\n-->\n\nCLI and server changes approved together.\n`;
 
-function fixture(target = 'preview', confirm = 'release dev to preview', { paddingFiles = 0 } = {}) {
+function fixture(target = 'production', confirm = 'release dev to main', { paddingFiles = 0 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'approved-release-'));
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: Infinity }).trim();
   const put = (name, value) => { mkdirSync(dirname(join(root, name)), { recursive: true }); writeFileSync(join(root, name), value); };
@@ -22,6 +22,7 @@ function fixture(target = 'preview', confirm = 'release dev to preview', { paddi
   put('apps/ui/app.config.js', 'export default { expo: { version: "1.0.0", name: "fixture" } };\n');
   put('apps/ui/src-tauri/tauri.conf.json', '{"version":"1.0.0","identifier":"fixture"}\n');
   put('apps/ui/CHANGELOG.md', '# Changelog\n');
+  put('apps/ui/sources/changelog/changelog.json', JSON.stringify({ entries: [], latestReleaseId: null }, null, 2));
   put('unrelated.txt', 'base\n');
   // Real checkouts list far more tracked paths than Node's default child-output buffer holds.
   for (let i = 0; i < paddingFiles; i += 1) put(`pad/${'d'.repeat(200)}/${'e'.repeat(200)}/${i}.txt`, '');
@@ -49,7 +50,7 @@ test('approved packet materializes exact notes and lockstep versions, preserving
     const first = f.invoke(); assert.equal(first.status, 0, first.stderr);
     const result = JSON.parse(first.stdout);
     assert.equal(result.kind, 'happier.materialized-release.v1');
-    assert.equal(result.baseSha, f.baseSha); assert.equal(result.target, 'preview');
+    assert.equal(result.baseSha, f.baseSha); assert.equal(result.target, 'production');
     assert.equal(result.sourceBranch, f.packet.intent.sourceBranch); assert.equal(result.releaseId, releaseId);
     assert.equal(f.git('rev-parse', 'HEAD^'), f.baseSha);
     assert.equal(f.git('rev-parse', 'HEAD'), result.sourceSha);
@@ -58,6 +59,11 @@ test('approved packet materializes exact notes and lockstep versions, preserving
     expected.hostedDispatch.inputs.authorized_promotion_source_sha = result.sourceSha;
     assert.deepEqual(result.intent, expected);
     assert.equal(f.git('show', 'HEAD:apps/ui/CHANGELOG.md'), notes.trim());
+    // The app bundles What's New from the same commit; a stale bundle fails the UI history check.
+    const bundled = JSON.parse(f.git('show', 'HEAD:apps/ui/sources/changelog/changelog.json'));
+    assert.equal(bundled.latestReleaseId, releaseId);
+    assert.deepEqual(bundled.entries.map((entry) => entry.title), [`Release ${releaseId}`]);
+    assert.doesNotMatch(JSON.stringify(bundled), /happier-release-note-projections/);
     for (const p of ['apps/server/package.json', 'packages/relay-server/package.json']) assert.equal(JSON.parse(f.git('show', `HEAD:${p}`)).version, '3.2.1');
     assert.equal(JSON.parse(f.git('show', 'HEAD:apps/cli/package.json')).version, '2.3.4');
     assert.equal(f.git('diff', '--cached', '--binary'), index);
@@ -70,7 +76,7 @@ test('approved packet materializes exact notes and lockstep versions, preserving
 });
 
 test('approved packet materializes in a repository whose tracked path listing exceeds 1 MiB', () => {
-  const f = fixture('preview', 'release dev to preview', { paddingFiles: 3000 });
+  const f = fixture('production', 'release dev to main', { paddingFiles: 3000 });
   try {
     assert.ok(f.git('ls-tree', '-r', '--name-only', '-z', f.baseSha).length > 1024 * 1024);
     const result = f.invoke(); assert.equal(result.status, 0, result.stderr);

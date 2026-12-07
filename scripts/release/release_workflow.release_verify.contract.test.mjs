@@ -8,6 +8,12 @@ import YAML from 'yaml';
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..', '..');
 
+test('one channel verification resolves the selected product suite union once', async () => {
+  const workflow = YAML.parse(await readFile(join(repoRoot, '.github/workflows/release-channel.yml'), 'utf8'));
+  const verifiers = Object.values(workflow.jobs).filter((job) => job.uses === './.github/workflows/release-verify.yml');
+  assert.equal(verifiers.length, 1, 'one admitted channel must resolve and run its artifact suite union once');
+});
+
 test('release workflow verifies immutable candidates before promoting preview or production channels', async () => {
   const raw = await readFile(join(repoRoot, '.github', 'workflows', 'release-channel.yml'), 'utf8');
 
@@ -36,12 +42,12 @@ test('release workflow verifies immutable candidates before promoting preview or
     'CLI artifacts must remain immutable candidates until verification succeeds',
   );
   for (const [product, publisher] of [['cli', 'cli_binaries'], ['stack', 'hstack_binaries'], ['server', 'server_runtime'], ['ui_web', 'ui_web']]) {
-    const verifier = workflow.jobs[`verify_${product}_candidate`];
+    const verifier = workflow.jobs.verify_candidates;
     assert.equal(verifier.uses, './.github/workflows/release-verify.yml');
-    assert.equal(verifier.with.candidate_source_sha, '${{ needs.prepare_release_candidate.outputs.source_sha }}');
-    assert.equal(verifier.with[`candidate_${product}_version`], `\${{ needs.publish_${publisher}.outputs.version }}`);
+    assert.equal(verifier.with.candidate_source_sha, '${{ needs.plan.outputs.source_sha }}');
+    assert.match(verifier.with[`candidate_${product}_version`], new RegExp(`needs\\.publish_${publisher}\\.outputs\\.version`));
     const promotion = workflow.jobs[`promote_${publisher}`];
-    assert.ok(promotion.needs.includes(`verify_${product}_candidate`));
+    assert.ok(promotion.needs.includes('verify_candidates'));
     assert.equal(promotion.with.retry_version, `\${{ needs.publish_${publisher}.outputs.version }}`);
   }
 
@@ -52,22 +58,20 @@ test('release workflow verifies immutable candidates before promoting preview or
     assert.ok(workflow.jobs.release_verify.needs.includes(optionalJob), `${optionalJob} must settle before channel promotion`);
   }
   assert.match(JSON.stringify(workflow.jobs.release_verify.steps), /Verify rolling references bind the candidate SHA/);
-  assert.deepEqual(workflow.jobs.plan.needs, ['release_actor_guard', 'resolve_resume', 'release_preflight']);
-  assert.match(String(workflow.jobs.plan.if), /needs\.release_preflight\.result == 'success'/);
-  assert.match(
-    raw,
-    /sync_dev:[\s\S]*?needs\.release_verify\.result == 'success'[\s\S]*?needs:\s*\[plan, promote_main, prepare_release_candidate, release_verify\]/,
-    'release.yml must gate the final production sync on release verification succeeding',
-  );
+  assert.ok(workflow.jobs.plan.steps.findIndex((step) => step.id === 'resolve_resume') < workflow.jobs.plan.steps.findIndex((step) => step.id === 'bump_plan'));
+  assert.equal(workflow.jobs.plan['continue-on-error'], undefined);
+  assert.deepEqual(workflow.jobs.sync_dev.needs, ['plan', 'promote_main', 'release_verify']);
+  assert.match(workflow.jobs.sync_dev.if, /needs\.release_verify\.result == 'success'/);
 });
 
-test('release resume rechecks risk-selected suites after the target branch has advanced', async () => {
+test('release resume consumes the original admitted risks after the target branch has advanced', async () => {
   const raw = await readFile(join(repoRoot, '.github', 'workflows', 'release-channel.yml'), 'utf8');
   const workflow = YAML.parse(raw);
-  const verification = workflow.jobs.verify_cli_candidate.with;
+  const verification = workflow.jobs.verify_candidates.with;
   for (const risk of ['cli_upgrade', 'session_continuity', 'relay_upgrade']) {
     assert.match(String(verification[`risk_${risk}`]), /needs\.plan\.outputs\.risk_/);
-    assert.match(String(verification[`risk_${risk}`]), /inputs\.resume_run_id != ''/);
+    assert.doesNotMatch(String(verification[`risk_${risk}`]), /resume_run_id/);
+    assert.match(workflow.jobs.plan.outputs[`risk_${risk}`], /steps\.resolve_resume\.outputs\.verification_risks_json/);
   }
 });
 
@@ -76,7 +80,7 @@ test('post-promotion verification receives the selected server runtime probe URL
   assert.ok(workflow.jobs.release_verify.needs.includes('deploy_server'));
   const serverProbe = workflow.jobs.release_verify.steps.find((step) => step.name === 'Verify loaded server API revision');
   assert.ok(serverProbe, 'the short signoff must retain the deployed-server identity check');
-  assert.equal(serverProbe.env.CANDIDATE_SOURCE_SHA, '${{ needs.prepare_release_candidate.outputs.source_sha }}');
+  assert.equal(serverProbe.env.CANDIDATE_SOURCE_SHA, '${{ needs.plan.outputs.source_sha }}');
   assert.equal(serverProbe.env.SERVER_API_VERSION_URL, "${{ inputs.environment == 'production' && vars.HAPPIER_SERVER_API_PRODUCTION_VERSION_URL || vars.HAPPIER_SERVER_API_PREVIEW_VERSION_URL }}");
   assert.match(
     String(serverProbe.if),
@@ -95,7 +99,7 @@ test('preview and stable releases advance a pre-promotion issue snapshot only af
   const snapshot = workflow.jobs.snapshot_release_issues;
   const advance = workflow.jobs.advance_release_issues;
 
-  assert.ok(snapshot.needs.includes('release_actor_guard'));
+  assert.ok(snapshot.needs.includes('plan'));
   assert.equal(snapshot.permissions.issues, 'read');
   assert.match(JSON.stringify(snapshot.steps), /reconcile-issue-stage\.mjs snapshot/);
   assert.match(JSON.stringify(snapshot.steps), /stage:source/);
@@ -105,8 +109,8 @@ test('preview and stable releases advance a pre-promotion issue snapshot only af
   assert.match(JSON.stringify(snapshot.steps), /inputs\.environment == 'preview'/);
   assert.match(JSON.stringify(snapshot.steps), /release dev to main/);
   assert.match(JSON.stringify(snapshot.steps), /reset main from dev/);
-  assert.match(JSON.stringify(snapshot.steps), /release preview to main/);
-  assert.match(JSON.stringify(snapshot.steps), /reset main from preview/);
+  assert.equal(snapshot.steps.find((step) => step.id === 'snapshot').env.INCLUDE_PREVIEW_STAGE, "${{ inputs.environment == 'production' }}", 'stable releases retain historical preview corrections after preview retirement');
+  assert.equal(advance.steps.find((step) => step.env?.INCLUDE_PREVIEW_STAGE).env.INCLUDE_PREVIEW_STAGE, "${{ inputs.environment == 'production' }}");
   const snapshotRun = String(snapshot.steps.find((step) => step.id === 'snapshot')?.run ?? '');
   assert.match(
     snapshotRun,
@@ -114,7 +118,7 @@ test('preview and stable releases advance a pre-promotion issue snapshot only af
     'source/dev queues must only be captured when the selected candidate comes from dev',
   );
   assert.equal(snapshot['continue-on-error'], true);
-  assert.ok(!workflow.jobs.plan.needs.includes('snapshot_release_issues'));
+  assert.ok(!(workflow.jobs.plan.needs ?? []).includes('snapshot_release_issues'));
 
   assert.deepEqual(advance.needs, ['snapshot_release_issues', 'release_verify', 'release_status']);
   assert.equal(advance['continue-on-error'], true);
@@ -132,58 +136,57 @@ test('preview and stable releases advance a pre-promotion issue snapshot only af
   assert.match(JSON.stringify(advance.steps), /stage:source/);
   assert.match(JSON.stringify(advance.steps), /stage:dev/);
   assert.match(JSON.stringify(advance.steps), /stage:preview/);
-  assert.match(JSON.stringify(advance.steps), /release preview to main/);
   assert.match(JSON.stringify(advance.steps), /inputs\.environment == 'production' && 'stage:stable' \|\| 'stage:preview'/);
 });
 
 test('release workflow binds admitted notes and source before products and moves the channel last', async () => {
   const raw = await readFile(join(repoRoot, '.github', 'workflows', 'release-channel.yml'), 'utf8');
   const { jobs } = YAML.parse(raw);
-  assert.ok(jobs.admit_release_notes.needs.includes('release_preflight'));
+  const plan = jobs.plan;
+  const source = plan.steps.find((step) => step.id === 'planning_source');
+  const notes = plan.steps.find((step) => step.id === 'release_notes');
+  assert.ok(plan.steps.indexOf(source) < plan.steps.indexOf(notes));
+  assert.equal(plan.outputs.source_sha, '${{ steps.planning_source.outputs.source_sha }}');
+  assert.equal(source.env.PREFLIGHT_SOURCE_SHA, '${{ inputs.authorized_promotion_source_sha }}');
+  assert.match(source.run, /checkout_sha.*PREFLIGHT_SOURCE_SHA/s);
+  assert.equal(notes.env.SOURCE_SHA, '${{ steps.planning_source.outputs.source_sha }}');
   for (const id of ['promote_main', 'promote_preview']) {
-    assert.ok(jobs[id].needs.includes('admit_release_notes'));
+    assert.ok(jobs[id].needs.includes('plan'));
     assert.ok(jobs[id].needs.includes('release_verify'));
-    assert.equal(jobs[id].with.source_sha, '${{ needs.admit_release_notes.outputs.source_sha }}');
+    assert.equal(jobs[id].with.source_sha, '${{ needs.plan.outputs.source_sha }}');
   }
-  assert.ok(jobs.prepare_release_candidate.needs.includes('admit_release_notes'));
-  assert.ok(!jobs.prepare_release_candidate.needs.includes('promote_main'));
-  assert.ok(!jobs.prepare_release_candidate.needs.includes('promote_preview'));
-  const binding = jobs.prepare_release_candidate.steps.find((step) => step.id === 'source');
-  assert.match(binding.run, /--source-ref "\$AUTHORIZED_PROMOTION_SOURCE_SHA"/);
-  assert.match(binding.run, /--authorized-sha "\$AUTHORIZED_PROMOTION_SOURCE_SHA"/);
+  assert.ok(!(plan.needs ?? []).includes('promote_main'));
+  assert.ok(!(plan.needs ?? []).includes('promote_preview'));
 });
 
 test('release deploy planning compares deploy branches against the exact prepared candidate', async () => {
   const raw = await readFile(join(repoRoot, '.github', 'workflows', 'release-channel.yml'), 'utf8');
-  const deployPlan = raw.slice(raw.indexOf('\n  deploy_plan:'), raw.indexOf('\n  promote_main:'));
-
-  assert.match(deployPlan, /needs:\s*\[resolve_resume, plan, prepare_release_candidate\]/);
-  assert.match(deployPlan, /ref:\s*\$\{\{\s*needs\.prepare_release_candidate\.outputs\.source_sha\s*\}\}/);
-  assert.match(deployPlan, /SOURCE_SHA:\s*\$\{\{\s*needs\.prepare_release_candidate\.outputs\.source_sha\s*\}\}/);
-  assert.match(deployPlan, /--source-ref "\$\{SOURCE_SHA\}"/);
-  assert.doesNotMatch(deployPlan, /SOURCE_REF:\s*\$\{\{\s*inputs\.environment == 'production' && 'main' \|\| 'preview'\s*\}\}/);
+  const plan = YAML.parse(raw).jobs.plan;
+  const deployPlan = plan.steps.find((step) => step.id === 'deploy_plan');
+  assert.ok(plan.steps.findIndex((step) => step.id === 'identity') < plan.steps.indexOf(deployPlan));
+  assert.equal(deployPlan.env.SOURCE_SHA, '${{ steps.planning_source.outputs.source_sha }}');
+  assert.match(deployPlan.run, /--source-ref "\$\{SOURCE_SHA\}"/);
+  assert.doesNotMatch(JSON.stringify(deployPlan), /inputs\.environment == 'production' && 'main' \|\| 'preview'/);
 });
 
 test('release workflow derives validation, notes, and terminal status from the exact bound candidate', async () => {
   const raw = await readFile(join(repoRoot, '.github', 'workflows', 'release-channel.yml'), 'utf8');
-  const candidateVerification = raw.slice(raw.indexOf('\n  verify_cli_candidate:'), raw.indexOf('\n  promote_server_runtime:'));
+  const candidateVerification = raw.slice(raw.indexOf('\n  verify_candidates:'), raw.indexOf('\n  promote_server_runtime:'));
   const releaseStatus = raw.slice(raw.indexOf('\n  release_status:'), raw.indexOf('\n  sync_dev:'));
 
-  assert.match(
-    raw,
-    /release_preflight:[\s\S]*?validation_profile:\s*\$\{\{\s*steps\.profile\.outputs\.profile\s*\}\}[\s\S]*?checks_profile:\s*\$\{\{\s*steps\.profile\.outputs\.checks_profile\s*\}\}[\s\S]*?VALIDATION_PROFILE:\s*\$\{\{\s*inputs\.validation_profile\s*\}\}[\s\S]*?release-validation\/resolve-profile\.mjs/,
-    'the trusted public-contract resolver must own normal profile and checks-profile admission before CI',
-  );
-  assert.match(
-    raw,
-    /plan:[\s\S]*?validation_profile:\s*\$\{\{\s*needs\.release_preflight\.outputs\.validation_profile\s*\}\}[\s\S]*?checks_profile:\s*\$\{\{\s*needs\.release_preflight\.outputs\.checks_profile\s*\}\}/,
-  );
-  assert.doesNotMatch(raw, /inputs\.checks_profile/, 'no release path may accept a caller-selected checks profile');
-  assert.match(
-    raw,
-    /prepare_release_candidate:[\s\S]*?source_sha:[\s\S]*?release_notes_github_markdown:[\s\S]*?release_notes_expo_message:[\s\S]*?path:\s*release-source[\s\S]*?ref:\s*\$\{\{\s*steps\.source\.outputs\.authorized_sha\s*\}\}[\s\S]*?project-release-notes\.mjs/,
-    'one exact candidate checkout must project both publication note variants',
-  );
+  const plan = YAML.parse(raw).jobs.plan;
+  const profile = plan.steps.find((step) => step.id === 'profile');
+  assert.equal(plan.outputs.validation_profile, '${{ steps.profile.outputs.profile }}');
+  assert.equal(plan.outputs.checks_profile, '${{ steps.profile.outputs.checks_profile }}');
+  assert.equal(profile.env.VALIDATION_PROFILE, '${{ inputs.validation_profile }}');
+  assert.match(profile.run, /release-validation\/resolve-profile\.mjs/);
+  assert.doesNotMatch(raw, /inputs\.checks_profile/);
+  const checkout = plan.steps.find((step) => step.with?.path === 'release-source');
+  assert.equal(checkout.with.ref, '${{ inputs.authorized_promotion_source_sha }}');
+  const notes = plan.steps.find((step) => step.id === 'release_notes');
+  assert.match(notes.run, /project-release-notes\.mjs/);
+  assert.equal(plan.outputs.release_notes_github_markdown, '${{ steps.release_notes.outputs.github_markdown }}');
+  assert.equal(plan.outputs.release_notes_expo_message, '${{ steps.release_notes.outputs.expo_message }}');
   assert.match(candidateVerification, /validation_profile:\s*\$\{\{\s*needs\.plan\.outputs\.validation_profile\s*\}\}/);
   assert.doesNotMatch(raw, /release_verify:[\s\S]*?needs\.plan\.outputs\.checks_profile == 'full'/);
   assert.doesNotMatch(candidateVerification, /run_(?:installers_smoke|binary_smoke|cli_update_continuity|daemon_continuity|session_continuity):/);
@@ -201,7 +204,7 @@ test('release workflow derives validation, notes, and terminal status from the e
   ]) {
     assert.match(
       raw,
-      new RegExp(job + ':[\\s\\S]*?release_message:\\s*\\$\\{\\{\\s*needs\\.prepare_release_candidate\\.outputs\\.release_notes_github_markdown\\s*\\}\\}'),
+      new RegExp(job + ':[\\s\\S]*?release_message:\\s*\\$\\{\\{\\s*needs\\.plan\\.outputs\\.release_notes_github_markdown\\s*\\}\\}'),
       job + ' must consume the canonical GitHub note projection',
     );
   }
@@ -215,7 +218,7 @@ test('release workflow derives validation, notes, and terminal status from the e
   assert.doesNotMatch(raw, /supported_old_relay_compatibility/);
   assert.match(releaseStatus, /REQUEST_CLI:\s*\$\{\{[\s\S]*?needs\.plan\.outputs\.publish_cli_binaries_needed == 'true'[\s\S]*?\}\}/);
   assert.match(releaseStatus, /IMMUTABLE_VERIFICATION_RESULT:\s*\$\{\{\s*needs\.verify_release_candidates\.result\s*\}\}/);
-  assert.match(releaseStatus, /CLI_RESUME_VERIFIED:\s*\$\{\{\s*needs\.verify_cli_candidate\.result == 'success'\s*\}\}/);
+  assert.match(releaseStatus, /CLI_RESUME_VERIFIED:\s*\$\{\{\s*needs\.verify_candidates\.outputs\.cli_verified == 'true'\s*\}\}/);
   assert.match(releaseStatus, /project-release-status\.mjs/);
   assert.match(releaseStatus, /GITHUB_STEP_SUMMARY/);
   assert.match(raw, /combined_preview_production:[\s\S]*?default:\s*false/);
@@ -236,7 +239,7 @@ test('server releases admit the focused MySQL contract and stable platform evide
   const sourceValidation = YAML.parse(sourceValidationRaw);
   const mysqlGate = sourceValidation.jobs.mysql;
   const platformGate = sourceValidation.jobs.platform;
-  const admission = release.jobs.release_admission;
+  const admission = release.jobs.plan;
 
   assert.equal(mysqlGate.uses, './.github/workflows/extended-db-tests.yml');
   assert.match(mysqlGate.if, /needs\.source_plan\.outputs\.run_mysql == 'true'/);
@@ -258,22 +261,29 @@ test('server releases admit the focused MySQL contract and stable platform evide
   assert.equal(platformGate.with.select_jobs_explicitly, true);
   assert.equal(platformGate.with.run_self_host_systemd, true);
   assert.equal(platformGate.with.run_self_host_launchd, true);
-  assert.equal(platformGate.with.run_self_host_schtasks, true);
+  const schtasksSelection = platformGate.with.run_self_host_schtasks;
+  const selectSchtasks = Function('needs', `return (${schtasksSelection.replace(/^\$\{\{\s*|\s*\}\}$/g, '')});`);
+  for (const [proof, expected] of [[undefined, true], ['success', false]]) {
+    assert.equal(selectSchtasks({ ci: { outputs: { self_host_schtasks: proof } } }), expected,
+      'release runs the Windows source fixture only when matching CI proof is absent');
+  }
   assert.equal(platformGate.with.run_self_host_daemon, true);
 
-  assert.deepEqual(admission.needs, ['plan', 'admit_release_notes']);
+  assert.ok(admission.steps.findIndex((step) => step.id === 'release_notes') < admission.steps.findIndex((step) => /risk-selected publication admission/.test(step.name)));
+  // admit-release.mjs owns the CI gate (including the maintainer waiver); the job condition must not re-decide it.
+  assert.doesNotMatch(String(admission.if), /shared_ci_result/);
   const admissionScript = admission.steps.map((step) => step.run ?? '').join('\n');
   assert.match(admissionScript, /admit-release\.mjs/);
   const admissionStep = admission.steps.find((step) => String(step.name).includes('risk-selected publication admission'));
-  assert.equal(admissionStep.env.RISK_MYSQL_CONTRACT, '${{ needs.plan.outputs.risk_mysql_contract }}');
-  assert.equal(admissionStep.env.RISK_PLATFORM_SERVICES, '${{ needs.plan.outputs.risk_platform_services }}');
-  assert.equal(admissionStep.env.RISK_TRUST_ROOTS, '${{ needs.plan.outputs.risk_trust_roots }}');
-  assert.equal(admissionStep.env.PUBLISH_STACK, '${{ needs.plan.outputs.publish_stack }}');
+  assert.equal(admissionStep.env.RISK_MYSQL_CONTRACT, '${{ steps.plan.outputs.risk_mysql_contract }}');
+  assert.equal(admissionStep.env.RISK_PLATFORM_SERVICES, '${{ steps.plan.outputs.risk_platform_services }}');
+  assert.equal(admissionStep.env.RISK_TRUST_ROOTS, '${{ steps.plan.outputs.risk_trust_roots }}');
+  assert.equal(admissionStep.env.PUBLISH_STACK, admission.outputs.publish_stack.replace(/^\$\{\{ (.*) \}\}$/, "${{ format('{0}', $1) }}"));
   assert.equal(admissionStep.env.WAIVE_SOURCE_CHECKS, '${{ inputs.waive_ci }}');
 
   for (const jobName of ['promote_preview', 'promote_main']) {
-    assert.ok(release.jobs[jobName].needs.includes('release_admission'));
-    assert.match(String(release.jobs[jobName].if), /needs\.release_admission\.result == 'success'/);
+    assert.ok(release.jobs[jobName].needs.includes('plan'));
+    assert.match(String(release.jobs[jobName].if), /needs\.plan\.result == 'success'/);
   }
 
   for (const [inputName, jobName] of [
@@ -310,5 +320,5 @@ test('remote release uses one publication decision for publishers and their admi
   assert.match(planner.run, /--force-deploy "\$\{FORCE_DEPLOY\}"/);
   assert.match(workflow.jobs.publish_server_runtime.if, /needs\.plan\.outputs\.publish_server_runtime_needed == 'true'/);
   assert.match(workflow.jobs.publish_cli_binaries.if, /needs\.plan\.outputs\.publish_cli_binaries_needed == 'true'/);
-  assert.doesNotMatch(JSON.stringify(workflow.jobs.release_admission), /deploy_targets/);
+  assert.doesNotMatch(JSON.stringify(workflow.jobs.plan.steps.find((step) => /risk-selected publication admission/.test(step.name))), /deploy_targets/);
 });

@@ -5,10 +5,6 @@ ARG BUILDPLATFORM
 
 # Shared deps (alpine) for website/docs/webapp builds
 FROM node:${NODE_VERSION}-alpine AS deps-alpine
-# onnxruntime-node downloads CUDA binaries from GitHub on linux/x64 during install;
-# the images run on CPU, and that download source now returns 404. The CPU binaries
-# ship in the npm package, so skip the CUDA download.
-ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 WORKDIR /repo
 # Some workspace deps (e.g. node-pty) may not have prebuilt binaries for all architectures
 # and will fall back to node-gyp. Install the minimal toolchain + Python for reliable builds.
@@ -16,7 +12,7 @@ RUN apk add --no-cache libc6-compat python3 build-base
 ENV REDISMS_DISABLE_POSTINSTALL=1
 ENV YARN_CACHE_FOLDER=/tmp/.yarn-cache
 
- COPY package.json yarn.lock ./
+ COPY package.json yarn.lock .npmrc ./
 RUN mkdir -p apps/ui apps/server apps/cli apps/website apps/docs packages/agents packages/cli-common packages/connection-supervisor packages/privacy-kit packages/protocol packages/release-runtime packages/transfers packages/audio-stream-native packages/sherpa-native scripts/pipeline/expo
  COPY apps/ui/package.json apps/ui/
  COPY apps/server/package.json apps/server/
@@ -49,16 +45,12 @@ COPY packages/cli-common/workspaceBundleLock.mjs packages/cli-common/workspaceLo
 # We build the web export on the BUILDPLATFORM because the output is architecture-agnostic, and
 # running Node/Yarn under QEMU for linux/arm64 has proven unstable (SIGILL).
 FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS deps-alpine-build
-# onnxruntime-node downloads CUDA binaries from GitHub on linux/x64 during install;
-# the images run on CPU, and that download source now returns 404. The CPU binaries
-# ship in the npm package, so skip the CUDA download.
-ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 WORKDIR /repo
 RUN apk add --no-cache libc6-compat python3 build-base
 ENV REDISMS_DISABLE_POSTINSTALL=1
 ENV YARN_CACHE_FOLDER=/tmp/.yarn-cache
 
- COPY package.json yarn.lock ./
+ COPY package.json yarn.lock .npmrc ./
 RUN mkdir -p apps/ui apps/server apps/cli apps/website apps/docs packages/agents packages/cli-common packages/connection-supervisor packages/privacy-kit packages/protocol packages/release-runtime packages/transfers packages/audio-stream-native packages/sherpa-native scripts/pipeline/expo
  COPY apps/ui/package.json apps/ui/
  COPY apps/server/package.json apps/server/
@@ -89,16 +81,12 @@ COPY packages/cli-common/workspaceBundleLock.mjs packages/cli-common/workspaceLo
 
 # Shared deps (debian) for server builds (needs toolchain for native deps)
 FROM node:${NODE_VERSION} AS deps-debian
-# onnxruntime-node downloads CUDA binaries from GitHub on linux/x64 during install;
-# the images run on CPU, and that download source now returns 404. The CPU binaries
-# ship in the npm package, so skip the CUDA download.
-ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 RUN apt-get update && apt-get install -y python3 ffmpeg make g++ build-essential && rm -rf /var/lib/apt/lists/*
 WORKDIR /repo
 ENV REDISMS_DISABLE_POSTINSTALL=1
 ENV YARN_CACHE_FOLDER=/tmp/.yarn-cache
 
- COPY package.json yarn.lock ./
+ COPY package.json yarn.lock .npmrc ./
 RUN mkdir -p apps/server packages/agents packages/cli-common packages/privacy-kit packages/protocol packages/release-runtime scripts/pipeline/expo
  COPY apps/server/package.json apps/server/
  COPY packages/agents/package.json packages/agents/
@@ -165,7 +153,6 @@ ARG POSTHOG_API_KEY=""
 ARG POSTHOG_HOST=""
 ARG SENTRY_DSN=""
 ARG SENTRY_RELEASE=""
-ARG REVENUE_CAT_STRIPE=""
 ARG EXPO_PUBLIC_HAPPIER_SERVER_URL=""
 ARG EXPO_PUBLIC_HAPPY_SERVER_URL=""
 ARG EXPO_PUBLIC_SERVER_URL=""
@@ -180,7 +167,6 @@ ENV EXPO_PUBLIC_POSTHOG_HOST=$POSTHOG_HOST
 ENV EXPO_PUBLIC_SENTRY_DSN=$SENTRY_DSN
 ENV EXPO_PUBLIC_SENTRY_RELEASE=$SENTRY_RELEASE
 ENV EXPO_UNSTABLE_WEB_MODAL=1
-ENV EXPO_PUBLIC_REVENUE_CAT_STRIPE=$REVENUE_CAT_STRIPE
 ENV HAPPIER_EMBEDDED_POLICY_ENV=$HAPPIER_EMBEDDED_POLICY_ENV
 
 COPY .github/feature-policy ./.github/feature-policy
@@ -320,7 +306,7 @@ RUN --mount=type=cache,target=/tmp/.yarn-cache,sharing=locked \
 FROM node:${NODE_VERSION}-bookworm-slim AS relay-server-runtime-base
 WORKDIR /repo
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl sqlite3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl sqlite3 openssl \
     && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production
 ENV PORT=3005
@@ -362,7 +348,7 @@ FROM node:${NODE_VERSION} AS server
 WORKDIR /repo
 ARG SENTRY_RELEASE=""
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends -o APT::Keep-Downloaded-Packages=false python3 ffmpeg curl \
+    && apt-get install -y --no-install-recommends -o APT::Keep-Downloaded-Packages=false python3 ffmpeg curl openssl \
     && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production
 ENV PORT=3005
@@ -455,7 +441,7 @@ RUN set -eux; \
 FROM debian:12-slim AS relay-server
 WORKDIR /opt/happier/server
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl sqlite3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl sqlite3 openssl \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -s /bin/bash happier \
     && mkdir -p /data /opt/happier/server \

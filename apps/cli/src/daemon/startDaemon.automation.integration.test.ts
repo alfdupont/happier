@@ -76,6 +76,59 @@ async function waitForCondition(
   throw new Error(message);
 }
 
+// Observe the real owners without replacing their decisions. Only emit allowlisted,
+// non-secret facts after a failure; successful CI runs remain quiet.
+async function diagnoseLateDirectProfileRegistration(expectedRevision: string): Promise<() => string> {
+  const admission = await import('./connectedServices/startup/runtimeTargetRegistration');
+  const projection = await import('./connectedServices/accountGroups/generation/connectedServiceProjectionSnapshot');
+  const reconciliation = await import('./connectedServices/accountGroups/generation/reconcileConnectedServiceAuthGroupGenerations');
+  const startup = await import('./connectedServices/startup/refreshStartup');
+  const { ConnectedServiceRuntimeRegistry } = await import('./connectedServices/runtimeRegistry/registry');
+  const admitted = vi.spyOn(admission, 'shouldReconcileConnectedServiceRuntimeTargetRegistration');
+  const snapshots = vi.spyOn(projection, 'parseConnectedServiceProjectionSnapshot');
+  const deltas = vi.spyOn(projection, 'diffConnectedServiceProjectionSnapshots');
+  const refresh = vi.spyOn(startup, 'startConnectedServiceRefreshStartup');
+  const generations = vi.spyOn(reconciliation, 'reconcileConnectedServiceAuthGroupGenerationForRuntimeTarget');
+  const direct = vi.spyOn(reconciliation, 'reconcileConnectedServiceDirectCredentialRevisionForRuntimeTarget');
+  const registrations = vi.spyOn(ConnectedServiceRuntimeRegistry.prototype, 'listTargetRegistrations');
+  const current = vi.spyOn(ConnectedServiceRuntimeRegistry.prototype, 'isCurrentTargetRegistration');
+
+  return () => `Late direct-profile reconciliation gates: ${JSON.stringify({
+      registrationAdmission: admitted.mock.results.map(result => (
+        result.type === 'return' ? result.value : result.type
+      )),
+      snapshotEpochSelection: {
+        snapshots: snapshots.mock.results.map(result => {
+          if (result.type !== 'return') return { outcome: result.type };
+          const boundary = result.value.resolveCredentialBoundary('openai-codex', 'direct');
+          return {
+            status: boundary.status,
+            expectedRevision: boundary.status === 'present' && boundary.credentialRevision === expectedRevision,
+          };
+        }),
+        deltas: deltas.mock.results.map(result => result.type === 'return' ? {
+          groups: result.value.changedGroupScopes.length,
+          credentials: result.value.changedCredentialBoundaries.length,
+        } : { outcome: result.type }),
+        registrationCounts: registrations.mock.results.map(result => (
+          result.type === 'return' ? result.value.length : result.type
+        )),
+        currentRegistrations: current.mock.results.map(result => (
+          result.type === 'return' ? result.value : result.type
+        )),
+        generationConsumerAvailable: generations.mock.calls.map(([input]) => Boolean(input.consumer)),
+        directReconciliations: direct.mock.calls.map(([input]) => ({
+          bindings: input.target.activeBindings.length,
+          signalAborted: input.signal?.aborted ?? false,
+          boundary: input.resolveCredentialBoundary('openai-codex', 'direct').status,
+        })),
+      },
+      coordinatorAvailability: refresh.mock.results.map(result => (
+        result.type === 'return' ? result.value.coordinator !== null : result.type
+      )),
+    })}`;
+}
+
 function createDeferred<T>(): {
   promise: Promise<T>;
   resolve: (value: T) => void;
@@ -229,19 +282,8 @@ async function resetAutomationDaemonTestDefaults(): Promise<void> {
 const harness = vi.hoisted(() => {
   let resolveShutdown: ((value: { source: ShutdownSource; errorMessage?: string }) => void) | null = null;
   let requestShutdownRef: ((source: ShutdownSource, errorMessage?: string) => void) | null = null;
-  let machineConnectionStateListener: ((state: any) => void) | null = null;
   let autoShutdownAfterAutomationStart = true;
   let daemonControlServerParams: unknown = null;
-  let machineSyncClientOverride: unknown = null;
-  const machineUpdateListeners: Array<(update: any) => boolean | void> = [];
-  const accountSettingsVersionHintListeners: Array<(hint: { settingsVersion: number | null; source: string }) => void> = [];
-  const connectedServicesProjectionChangeListeners: Array<(hint: {
-    source: string;
-    executionAuthority: 'passive_projection' | 'fresh_user_action' | 'runtime_recovery';
-    signal: AbortSignal;
-    connectedServicesV2: unknown;
-    connectedServiceCredentialRevisionsV1: unknown;
-  }) => Promise<void> | void> = [];
   const axiosGet = vi.fn();
   const readAccountChangesCursor = vi.fn(async () => 0);
   const writeAccountChangesCursor = vi.fn(async () => {});
@@ -291,56 +333,82 @@ const harness = vi.hoisted(() => {
     async () => null,
   );
 
-  const apiMachine = {
-    getActiveRpcHandlerExecutions: vi.fn(() => []),
-    recoverDaemonTerminalSessionMutationJournals: vi.fn(async () => {}),
-    enqueueDaemonTerminalExactTurnEnd: vi.fn(async () => {}),
-    setRPCHandlers: vi.fn(),
-    onUpdate: vi.fn((listener: (update: any) => boolean | void) => {
-      machineUpdateListeners.push(listener);
-      return () => {
-        const index = machineUpdateListeners.indexOf(listener);
-        if (index >= 0) {
-          machineUpdateListeners.splice(index, 1);
-        }
-      };
-    }),
-    onAccountSettingsVersionHint: vi.fn((listener: (hint: { settingsVersion: number | null; source: string }) => void) => {
-      accountSettingsVersionHintListeners.push(listener);
-      return () => {
-        const index = accountSettingsVersionHintListeners.indexOf(listener);
-        if (index >= 0) {
-          accountSettingsVersionHintListeners.splice(index, 1);
-        }
-      };
-    }),
-    onPendingSessionActivationHint: vi.fn(() => () => {}),
-    onConnectedServicesProjectionChange: vi.fn((listener: typeof connectedServicesProjectionChangeListeners[number]) => {
-      connectedServicesProjectionChangeListeners.push(listener);
-      return () => {
-        const index = connectedServicesProjectionChangeListeners.indexOf(listener);
-        if (index >= 0) connectedServicesProjectionChangeListeners.splice(index, 1);
-      };
-    }),
-    onConnectionStateChange: vi.fn((listener: (state: any) => void) => {
-      machineConnectionStateListener = listener;
-      return () => {
-        if (machineConnectionStateListener === listener) {
-          machineConnectionStateListener = null;
-        }
-      };
-    }),
-    connect: vi.fn((params?: { onConnect?: () => void | Promise<void> }) => {
-      // Simulate a reconnect so we can assert automation assignment refresh isn't
-      // blocked after the per-connection metadata refresh.
-      void params?.onConnect?.();
-      void params?.onConnect?.();
-    }),
-    updateMachineMetadata: vi.fn(async () => {}),
-    updateDaemonState: vi.fn(async () => {}),
-    shutdown: vi.fn(),
-  };
-  const machineSyncClient = vi.fn(() => machineSyncClientOverride ?? apiMachine);
+  // A stopped daemon can finish background startup after its mocked process.exit.
+  // Give each test its own transport and listeners so that work stays with that client.
+  function createMachineFixture() {
+    let machineSyncClientOverride: unknown = null;
+    let machineConnectionStateListener: ((state: any) => void) | null = null;
+    const machineUpdateListeners: Array<(update: any) => boolean | void> = [];
+    const accountSettingsVersionHintListeners: Array<(hint: { settingsVersion: number | null; source: string }) => void> = [];
+    const connectedServicesProjectionChangeListeners: Array<(hint: {
+      source: string;
+      executionAuthority: 'passive_projection' | 'fresh_user_action' | 'runtime_recovery';
+      signal: AbortSignal;
+      connectedServicesV2: unknown;
+      connectedServiceCredentialRevisionsV1: unknown;
+    }) => Promise<void> | void> = [];
+    const apiMachine = {
+      getActiveRpcHandlerExecutions: vi.fn(() => []),
+      recoverDaemonTerminalSessionMutationJournals: vi.fn(async () => {}),
+      enqueueDaemonTerminalExactTurnEnd: vi.fn(async () => {}),
+      setRPCHandlers: vi.fn(),
+      onUpdate: vi.fn((listener: (update: any) => boolean | void) => {
+        machineUpdateListeners.push(listener);
+        return () => {
+          const index = machineUpdateListeners.indexOf(listener);
+          if (index >= 0) {
+            machineUpdateListeners.splice(index, 1);
+          }
+        };
+      }),
+      onAccountSettingsVersionHint: vi.fn((listener: (hint: { settingsVersion: number | null; source: string }) => void) => {
+        accountSettingsVersionHintListeners.push(listener);
+        return () => {
+          const index = accountSettingsVersionHintListeners.indexOf(listener);
+          if (index >= 0) {
+            accountSettingsVersionHintListeners.splice(index, 1);
+          }
+        };
+      }),
+      onPendingSessionActivationHint: vi.fn(() => () => {}),
+      onConnectedServicesProjectionChange: vi.fn((listener: typeof connectedServicesProjectionChangeListeners[number]) => {
+        connectedServicesProjectionChangeListeners.push(listener);
+        return () => {
+          const index = connectedServicesProjectionChangeListeners.indexOf(listener);
+          if (index >= 0) connectedServicesProjectionChangeListeners.splice(index, 1);
+        };
+      }),
+      onConnectionStateChange: vi.fn((listener: (state: any) => void) => {
+        machineConnectionStateListener = listener;
+        return () => {
+          if (machineConnectionStateListener === listener) {
+            machineConnectionStateListener = null;
+          }
+        };
+      }),
+      connect: vi.fn((params?: { onConnect?: () => void | Promise<void> }) => {
+        // Simulate a reconnect so we can assert automation assignment refresh isn't
+        // blocked after the per-connection metadata refresh.
+        void params?.onConnect?.();
+        void params?.onConnect?.();
+      }),
+      updateMachineMetadata: vi.fn(async () => {}),
+      updateDaemonState: vi.fn(async () => {}),
+      shutdown: vi.fn(),
+    };
+    return {
+      apiMachine,
+      // Capture the fixture when ApiClient.create reads this factory, before
+      // background machine registration can outlive a mocked process.exit.
+      machineSyncClient: vi.fn(() => machineSyncClientOverride ?? apiMachine),
+      setMachineSyncClientOverride: (client: unknown) => { machineSyncClientOverride = client; },
+      machineUpdateListeners,
+      accountSettingsVersionHintListeners,
+      connectedServicesProjectionChangeListeners,
+      emitMachineConnectionState: (state: any) => machineConnectionStateListener?.(state),
+    };
+  }
+  let machineFixture = createMachineFixture();
 
   const lockHandle = { release: vi.fn(async () => {}) };
 
@@ -364,10 +432,10 @@ const harness = vi.hoisted(() => {
     automationWorkerRefreshAssignments,
     automationWorkerPause,
     automationWorkerResume,
-    apiMachine,
-    machineSyncClient,
+    get apiMachine() { return machineFixture.apiMachine; },
+    get machineSyncClient() { return machineFixture.machineSyncClient; },
     setMachineSyncClientOverride: (client: unknown) => {
-      machineSyncClientOverride = client;
+      machineFixture.setMachineSyncClientOverride(client);
     },
     axiosGet,
     readAccountChangesCursor,
@@ -380,7 +448,7 @@ const harness = vi.hoisted(() => {
     connectedServiceQuotasResume,
     connectedServiceQuotasStop,
     createDaemonShutdownController,
-    emitMachineConnectionState: (state: any) => machineConnectionStateListener?.(state),
+    emitMachineConnectionState: (state: any) => machineFixture.emitMachineConnectionState(state),
     setAutoShutdownAfterAutomationStart: (value: boolean) => {
       autoShutdownAfterAutomationStart = value;
     },
@@ -388,19 +456,16 @@ const harness = vi.hoisted(() => {
       daemonControlServerParams = params;
     },
     getDaemonControlServerParams: () => daemonControlServerParams,
-    machineUpdateListeners,
-    accountSettingsVersionHintListeners,
-    connectedServicesProjectionChangeListeners,
+    get machineUpdateListeners() { return machineFixture.machineUpdateListeners; },
+    get accountSettingsVersionHintListeners() { return machineFixture.accountSettingsVersionHintListeners; },
+    get connectedServicesProjectionChangeListeners() { return machineFixture.connectedServicesProjectionChangeListeners; },
     listConnectedServiceAuthGroups,
     getConnectedServiceAuthGroup,
     getAccountEncryptionMode,
     getConnectedServiceCredentialPlain,
     getConnectedServiceCredentialSealed,
     resetDaemonListeners: () => {
-      machineConnectionStateListener = null;
-      machineUpdateListeners.splice(0, machineUpdateListeners.length);
-      accountSettingsVersionHintListeners.splice(0, accountSettingsVersionHintListeners.length);
-      connectedServicesProjectionChangeListeners.splice(0, connectedServicesProjectionChangeListeners.length);
+      machineFixture = createMachineFixture();
       daemonControlServerParams = null;
     },
     requestShutdown: (source: ShutdownSource) => requestShutdownRef?.(source),
@@ -714,10 +779,6 @@ vi.mock('@/integrations/tmux', () => ({
   selectPreferredTmuxSessionName: vi.fn(),
   TmuxUtilities: {},
   isTmuxAvailable: vi.fn(() => false),
-}));
-
-vi.mock('@/terminal/runtime/terminalConfig', () => ({
-  resolveTerminalRequestFromSpawnOptions: vi.fn(() => ({ requested: null })),
 }));
 
 vi.mock('@/terminal/runtime/envVarSanitization', () => ({
@@ -1128,6 +1189,29 @@ describe('startDaemon automation wiring (integration)', () => {
     vi.restoreAllMocks();
     harness.setAutoShutdownAfterAutomationStart(true);
     harness.resetDaemonListeners();
+  });
+
+  it('keeps a retired API machine acquisition out of the next fixture connection listeners', async () => {
+    const { ApiClient } = await import('@/api/api');
+    const retiredApi = await ApiClient.create(automationCredentials);
+    harness.resetDaemonListeners();
+    const currentListener = vi.fn();
+    harness.apiMachine.onConnectionStateChange(currentListener);
+    const retiredClient = await retiredApi.machineSyncClient(createRegisteredMachine('machine-automation'));
+    const retiredListener = vi.fn();
+    retiredClient.onConnectionStateChange(retiredListener);
+    const state = {
+      phase: 'online' as const,
+      reason: 'initial_connect' as const,
+      attempt: 0,
+      nextRetryAt: null,
+      lastConnectedAt: Date.now(),
+      lastDisconnectedAt: null,
+      lastErrorMessage: null,
+    };
+    harness.emitMachineConnectionState(state);
+    expect(currentListener).toHaveBeenCalledWith(state);
+    expect(retiredListener).not.toHaveBeenCalled();
   });
 
   it('drains a stranded runtime-auth report through source authorization after publishing daemon state', async () => {
@@ -3836,6 +3920,8 @@ describe('startDaemon automation wiring (integration)', () => {
     harness.setAutoShutdownAfterAutomationStart(false);
     const credentialRevisionA = 'csr_aaaaaaaaaaaaaaaaaaaaaa';
     const credentialRevisionB = 'csr_bbbbbbbbbbbbbbbbbbbbbb';
+    const diagnostics = await diagnoseLateDirectProfileRegistration(credentialRevisionB);
+    let run: Promise<void> | undefined;
     try {
       const { HAPPIER_CONNECTED_SERVICE_SELECTIONS_ENV_KEY } = await import(
         './connectedServices/connectedServiceChildEnvironment'
@@ -3857,10 +3943,12 @@ describe('startDaemon automation wiring (integration)', () => {
         ConnectedServiceRefreshCoordinator.prototype,
         'handleExternalCredentialUpdate',
       );
+      const { startConnectedServiceRefreshStartup } = await import('./connectedServices/startup/refreshStartup');
       const { startDaemon } = await import('./startDaemon');
-      const run = startDaemon();
+      run = startDaemon();
       await waitForCondition(
-        () => harness.connectedServicesProjectionChangeListeners.length === 2 && runtimeRegistry !== null,
+        () => harness.connectedServicesProjectionChangeListeners.length === 2 && runtimeRegistry !== null
+          && vi.mocked(startConnectedServiceRefreshStartup).mock.results.length === 1,
         'Expected connected-services projection and runtime-registry composition',
       );
       const signal = new AbortController().signal;
@@ -3904,7 +3992,7 @@ describe('startDaemon automation wiring (integration)', () => {
       runtimeRegistry!.registerTarget(registration);
       await harness.connectedServicesProjectionChangeListeners[0]?.({ ...projection, source: 'flush-reregistration' });
 
-      expect(applySpy).toHaveBeenCalledOnce();
+      expect(applySpy, diagnostics()).toHaveBeenCalledOnce();
       expect(applySpy).toHaveBeenCalledWith({
         serviceId: 'openai-codex',
         profileId: 'direct',
@@ -3916,22 +4004,44 @@ describe('startDaemon automation wiring (integration)', () => {
         executionAuthority: 'passive_projection',
       });
       expect(fetchSessionsPage).not.toHaveBeenCalled();
-      harness.requestShutdown('happier-cli');
-      await run;
     } finally {
+      harness.requestShutdown('happier-cli');
+      if (run) await run;
       exitSpy.mockRestore();
     }
   });
 
-  it('retries a failed late direct-profile registration on an identical projection, then dedupes after success', async () => {
+  it('retries a failed late direct-profile registration after a stopped daemon finishes startup, then dedupes after success', async () => {
     const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
     harness.setAutoShutdownAfterAutomationStart(false);
     const credentialRevisionA = 'csr_aaaaaaaaaaaaaaaaaaaaaa';
     const credentialRevisionB = 'csr_bbbbbbbbbbbbbbbbbbbbbb';
-    const latePid = 7413;
-    const lateSessionId = 'late-direct-retry-target';
-    let daemonTrackedSessionsByPid: Map<number, TrackedSession> | null = null;
+    const stoppedStartup = createDeferred<void>();
+    let stoppedRun: Promise<void> | undefined;
+    let run: Promise<void> | undefined;
     try {
+      // process.exit is stubbed, so an earlier daemon can still finish startup after a reset.
+      const stoppedMachine = harness.apiMachine;
+      stoppedMachine.connect.mockImplementation(() => {});
+      stoppedMachine.recoverDaemonTerminalSessionMutationJournals.mockImplementationOnce(() => stoppedStartup.promise);
+      const { startDaemon: startStoppedDaemon } = await import('./startDaemon');
+      stoppedRun = startStoppedDaemon();
+      await waitForCondition(() => harness.apiMachine.recoverDaemonTerminalSessionMutationJournals.mock.calls.length === 1,
+        'Expected stopped daemon to pause during machine startup');
+      harness.requestShutdown('happier-cli');
+      await stoppedRun;
+      stoppedRun = undefined;
+      vi.resetModules();
+      vi.clearAllMocks();
+      harness.resetDaemonListeners();
+      await resetAutomationDaemonTestDefaults();
+      stoppedStartup.resolve(undefined);
+      await waitForCondition(() => stoppedMachine.onConnectedServicesProjectionChange.mock.calls.length === 2,
+        'Expected stopped daemon late callbacks');
+      const diagnostics = await diagnoseLateDirectProfileRegistration(credentialRevisionB);
+      const latePid = 7413;
+      const lateSessionId = 'late-direct-retry-target';
+      let daemonTrackedSessionsByPid: Map<number, TrackedSession> | null = null;
       const { HAPPIER_CONNECTED_SERVICE_SELECTIONS_ENV_KEY } = await import(
         './connectedServices/connectedServiceChildEnvironment'
       );
@@ -3958,7 +4068,7 @@ describe('startDaemon automation wiring (integration)', () => {
         'handleExternalCredentialUpdate',
       );
       const { startDaemon } = await import('./startDaemon');
-      const run = startDaemon();
+      run = startDaemon();
       await waitForCondition(
         () => harness.connectedServicesProjectionChangeListeners.length === 2
           && runtimeRegistry !== null
@@ -4016,12 +4126,13 @@ describe('startDaemon automation wiring (integration)', () => {
           }]),
         },
       });
-      await waitForCondition(() => applySpy.mock.calls.length === 1, 'Expected failed registration reconciliation');
+      await waitForCondition(() => applySpy.mock.calls.length === 1, 'Expected failed registration reconciliation')
+        .catch((cause: unknown) => { throw new Error(diagnostics(), { cause }); });
 
       await harness.connectedServicesProjectionChangeListeners[0]?.({ ...projection, source: 'identical-retry' });
       await harness.connectedServicesProjectionChangeListeners[0]?.({ ...projection, source: 'identical-deduped' });
 
-      expect(applySpy).toHaveBeenCalledTimes(2);
+      expect(applySpy, diagnostics()).toHaveBeenCalledTimes(2);
       expect(applySpy).toHaveBeenLastCalledWith({
         serviceId: 'openai-codex',
         profileId: 'direct',
@@ -4032,9 +4143,11 @@ describe('startDaemon automation wiring (integration)', () => {
         },
         executionAuthority: 'passive_projection',
       });
-      harness.requestShutdown('happier-cli');
-      await run;
     } finally {
+      stoppedStartup.resolve(undefined);
+      harness.requestShutdown('happier-cli');
+      if (stoppedRun) await stoppedRun;
+      if (run) await run;
       exitSpy.mockRestore();
     }
   });

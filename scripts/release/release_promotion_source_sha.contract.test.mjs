@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { parse } from 'yaml';
 import { dirname, resolve } from 'node:path';
@@ -18,8 +18,8 @@ test('legacy 0.2 callers cannot activate Qualified V4 through the local release 
   const stub = createReleaseCliDryRunEnv();
   try {
     const result = spawnSync(process.execPath, [
-      pipelineCli, 'release', '--confirm', 'release dev to preview',
-      '--repository', 'happier-dev/happier', '--deploy-environment', 'preview',
+      pipelineCli, 'release', '--confirm', 'release dev to main',
+      '--repository', 'happier-dev/happier', '--deploy-environment', 'production',
       '--qualified-v4-activation-approval', 'true', '--dry-run', '--json',
     ], { cwd: repoRoot, env: stub.env, encoding: 'utf8', timeout: RELEASE_CLI_DRY_RUN_TIMEOUT_MS });
     assert.equal(result.status, 1);
@@ -211,7 +211,7 @@ test('release dry-run JSON requires a project release-notes ID before resolving 
   }
 });
 
-test('combined preview and production dry-run binds one exact dev source and stable validation profile', () => {
+test('direct Dev to production dry-run binds one exact dev source and stable validation profile', () => {
   const stub = createReleaseCliDryRunEnv();
   try {
     const raw = execFileSync(
@@ -220,11 +220,11 @@ test('combined preview and production dry-run binds one exact dev source and sta
         pipelineCli,
         'release',
         '--confirm',
-        'release dev to preview and main',
+        'release dev to main',
         '--repository',
         'happier-dev/happier',
         '--deploy-environment',
-        'preview-and-production',
+        'production',
         '--dry-run',
         '--json',
         '--operation-id',
@@ -252,14 +252,17 @@ test('combined preview and production dry-run binds one exact dev source and sta
   }
 });
 
-test('new combined release plans stay at an explicitly selected candidate after dev advances', () => {
+test('new production release plans stay at an explicitly selected candidate after dev advances', () => {
   const root = mkdtempSync(resolve(tmpdir(), 'happier-release-pinned-target-'));
   const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git(root, ['init', 'work']);
   const work = resolve(root, 'work');
   git(work, ['config', 'user.name', 'Release Test']);
   git(work, ['config', 'user.email', 'release-test@example.invalid']);
-  git(work, ['commit', '--allow-empty', '-m', 'validated candidate']);
+  mkdirSync(resolve(work, 'apps/ui'), { recursive: true });
+  writeFileSync(resolve(work, 'apps/ui/package.json'), JSON.stringify({ version: '0.2.1' }));
+  git(work, ['add', '--', 'apps/ui/package.json']);
+  git(work, ['commit', '-m', 'validated candidate']);
   const candidate = git(work, ['rev-parse', 'HEAD']);
   git(work, ['commit', '--allow-empty', '-m', 'later merge']);
   const tip = git(work, ['rev-parse', 'HEAD']);
@@ -267,9 +270,9 @@ test('new combined release plans stay at an explicitly selected candidate after 
   git(work, ['remote', 'add', 'origin', resolve(root, 'remote.git')]);
   git(work, ['push', 'origin', 'HEAD:refs/heads/dev']);
   const plan = (sourceArgs) => JSON.parse(execFileSync(process.execPath, [
-    pipelineCli, 'release', '--confirm', 'release dev to preview and main',
+    pipelineCli, 'release', '--confirm', 'release dev to main',
     '--repository', 'happier-dev/happier',
-    '--deploy-environment', 'preview-and-production', '--dry-run', '--json',
+    '--deploy-environment', 'production', '--dry-run', '--json',
     '--operation-id', 'rel_pinned_candidate', '--release-notes-id', '2026-10-08.1', ...sourceArgs,
   ], { cwd: work, env: { ...process.env, HAPPIER_PIPELINE_REPO_ROOT: work }, encoding: 'utf8' }));
   assert.equal(plan(['--source-sha', candidate]).authorizedPromotionSourceSha, candidate);
@@ -283,9 +286,9 @@ test('both release snapshot paths bind issue eligibility to the cumulative candi
   const single = parse(await readFile(resolve(repoRoot, '.github/workflows/release-channel.yml'), 'utf8'));
   const combined = parse(await readFile(resolve(repoRoot, '.github/workflows/release.yml'), 'utf8'));
   const snapshot = single.jobs.snapshot_release_issues;
-  assert.ok(snapshot.needs.includes('release_preflight'));
+  assert.ok(snapshot.needs.includes('plan'));
   const step = snapshot.steps.find((item) => item.id === 'snapshot');
-  assert.equal(step.env.CANDIDATE_SHA, '${{ needs.release_preflight.outputs.source_sha }}');
+  assert.equal(step.env.CANDIDATE_SHA, '${{ needs.plan.outputs.source_sha }}');
   assert.equal(step.env.BASE_SHA, undefined);
   for (const job of [snapshot, combined.jobs.snapshot_release_issues]) {
     const run = job.steps.find((item) => item.id === 'snapshot').run;
@@ -323,9 +326,9 @@ test('release workflow admits one authorized promotion-source SHA and passes it 
   const channelRaw = await readFile(resolve(repoRoot, '.github/workflows/release-channel.yml'), 'utf8');
   assert.match(
     channelRaw,
-    /Checkout authorized release planning source[\s\S]*?ref: \$\{\{ needs\.release_preflight\.outputs\.source_sha \}\}/,
+    /Checkout authorized release planning source[\s\S]*?ref: \$\{\{ inputs\.authorized_promotion_source_sha \}\}/,
   );
   assert.match(channelRaw, /promote_main:[\s\S]*?source_sha: \$\{\{[^\n]+\}\}/);
   assert.match(channelRaw, /promote_preview:[\s\S]*?source_sha: \$\{\{[^\n]+\}\}/);
-  assert.match(channelRaw, /sync_dev:[\s\S]*?source_sha: \$\{\{ needs\.prepare_release_candidate\.outputs\.source_sha \}\}/);
+  assert.match(channelRaw, /sync_dev:[\s\S]*?source_sha: \$\{\{ needs\.plan\.outputs\.source_sha \}\}/);
 });

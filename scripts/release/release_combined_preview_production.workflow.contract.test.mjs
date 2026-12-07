@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import { evaluate as evaluateCondition } from './releaseConditionsTestkit.mjs';
 import { summarizeReleaseStatus } from '../pipeline/release/summarize-release-status.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -18,9 +19,9 @@ async function workflow(name) {
 test('all release selections share one static channel tree and one source-risk union', async () => {
   const [combined, release] = await Promise.all([workflow('release.yml'), workflow('release-channel.yml')]);
   await assert.rejects(readFile(join(repoRoot, '.github/workflows/release-preview-and-production.yml')), { code: 'ENOENT' });
-  assert.ok(combined.on.workflow_dispatch.inputs.environment.options.includes('preview-and-production'));
+  assert.deepEqual(combined.on.workflow_dispatch.inputs.environment.options, ['production']);
   assert.equal(combined.jobs.source_validation.uses, './.github/workflows/release-source-validation.yml');
-  assert.equal(combined.jobs.source_validation.with.base_refs, "${{ inputs.environment == 'preview-and-production' && 'preview,main' || inputs.environment == 'preview' && 'preview' || 'main' }}");
+  assert.equal(combined.jobs.source_validation.with.base_refs, "${{ inputs.validation_profile == 'hotfix' && needs.release_preflight.outputs.base_ref || inputs.environment == 'preview-and-production' && 'preview,main' || inputs.environment == 'preview' && 'preview' || 'main' }}");
   const calls = Object.values(combined.jobs).filter(job => job.uses === './.github/workflows/release-channel.yml');
   assert.equal(calls.length, 1, 'conditional copies expand even when they are skipped at runtime');
   const channel = combined.jobs.release_channels;
@@ -128,13 +129,17 @@ test('the reusable channel retains the canonical top-level OIDC caller identity'
   const env = { ...process.env, CALLER_REPOSITORY: 'happier-dev/happier', WORKFLOW_REPOSITORY: 'happier-dev/happier',
     WORKFLOW_REF: 'happier-dev/happier/.github/workflows/release-channel.yml@refs/heads/dev',
     CALLER_WORKFLOW_REF: 'happier-dev/happier/.github/workflows/release.yml@refs/heads/dev' };
-  const guard = channel.jobs.trusted_ref_guard.steps[0].run;
-  const run = overrides => spawnSync('bash', ['-c', guard], { env: { ...env, ...overrides }, encoding: 'utf8' });
-  assert.equal(run({}).status, 0);
+  const admitted = overrides => evaluateCondition(channel.jobs.plan.if, {}, {}, {
+    repository: overrides.CALLER_REPOSITORY ?? env.CALLER_REPOSITORY,
+    workflow_ref: overrides.CALLER_WORKFLOW_REF ?? env.CALLER_WORKFLOW_REF,
+    event_name: 'workflow_dispatch', ref: 'refs/heads/dev',
+  });
+  assert.equal(admitted({}), true);
   for (const caller of ['release-channel.yml', 'release-preview-and-production.yml']) {
-    assert.notEqual(run({ CALLER_WORKFLOW_REF: `happier-dev/happier/.github/workflows/${caller}@refs/heads/dev` }).status, 0);
+    assert.equal(admitted({ CALLER_WORKFLOW_REF: `happier-dev/happier/.github/workflows/${caller}@refs/heads/dev` }), false);
   }
-  assert.notEqual(run({ WORKFLOW_REF: env.WORKFLOW_REF.replace('heads/dev', 'heads/topic/untrusted') }).status, 0);
+  assert.equal(admitted({ CALLER_REPOSITORY: 'fork/happier' }), false);
+
 });
 
 
