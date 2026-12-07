@@ -64,7 +64,7 @@ A lane owns its analysis, implementation, focused tests, relevant validation, co
 
 ## 5. Execute every unit through `happier-implement`
 
-Apply `.agents/skills/happier-implement` to each execution unit, using the approved requirements as its outcome and evidence contract. Validate at the earliest tier that consumes the changed behavior, batching shared package/runtime setup under root **Validation** without dropping a material obligation.
+Apply `.agents/skills/happier-implement` to each execution unit, using the approved requirements as its outcome and evidence contract. Validate at the earliest tier that consumes the changed behavior, batching shared package/runtime setup under `.agents/skills/happier-testing` → **Broaden validation** without dropping a material obligation.
 
 The plan remains authoritative. Use best judgment only for details it intentionally leaves open. Do not reduce required integration, migration, removals, compatibility, UX, platform support, testing, or validation.
 

@@ -50,7 +50,7 @@ Check the deliverable against the patterns that read as skill and aren't (`docs/
 
 ## Self-check and independent review boundary
 
-Schedule adversarial review with the work at the boundary defined by root `AGENTS.md` and `.agents/skills/happier-review`:
+Schedule adversarial review with the work at the boundary defined by `.agents/skills/happier-review`:
 
 - The author runs this compact self-attack in place before every non-trivial handoff and when a hypothesis changes. It creates no separate reviewer, workspace, report, approval gate, or durable status update; mention only changes it caused and unresolved risk in the normal handoff.
 - Formal independent review is normally batched at the fewest substantial integrated boundaries needed by the approved plan, plus explicit user-requested reviews and high-risk schema/data/security/user-visible/release triggers—not every lane, commit, gate, or microchange.

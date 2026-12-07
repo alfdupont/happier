@@ -35,7 +35,7 @@ Measure the moment that hurts. Some costs are steady-state, not open-time; some 
 
 ## 2. Pick the instrument that can see the cost
 
-Get a **total** first — total blocked/elapsed time for the phase — then reconcile every instrument's attributed total against it, per the instrument-coverage rule in root `AGENTS.md`. What that rule costs when skipped, measured here: a React profiler reported ~1.4 s while the JS thread was blocked ~12 s; 88% of the cost was outside React, and a full round of work went into render churn that was not the bottleneck.
+Get a **total** first — total blocked/elapsed time for the phase — then reconcile every instrument's attributed total against it, per the instrument-coverage rule above. What that rule costs when skipped, measured here: a React profiler reported ~1.4 s while the JS thread was blocked ~12 s; 88% of the cost was outside React, and a full round of work went into render churn that was not the bottleneck.
 
 Route to the instrument by what it can observe:
 
@@ -91,7 +91,7 @@ Then, before any edit:
 > **Hypothesis:** `<cost>` is caused by `<work>` because `<evidence>`.
 > **Verification:** measure with `<tool>`, inspect `<files>`.
 
-If `<evidence>` is a subtraction ("the rest must be X"), root `AGENTS.md` already rules that a hypothesis, not a measurement — go observe X before fixing it.
+If `<evidence>` is a subtraction ("the rest must be X"), the rules above already make that a hypothesis, not a measurement — go observe X before fixing it.
 
 ## 4. Build the falsifying control before the fix
 
@@ -102,9 +102,9 @@ Good controls: same flow twice (cold vs warm), the flow with one input emptied, 
 ## 5. Change, prove, and be willing to revert
 
 - Fix at the canonical owner via `.agents/skills/happier-implement`; a perf fix that adds a second path for the same concept is a defect, not an optimization.
-- Replay the *same* flow, phase, and workload with the same instrument, under root `AGENTS.md`'s paired-measurement gate. Concretely here, work-avoided proofs are call counts, commit counts, bytes parsed, and blocked ms.
+- Replay the *same* flow, phase, and workload with the same instrument, under the paired-measurement rule above. Concretely here, work-avoided proofs are call counts, commit counts, bytes parsed, and blocked ms.
 - **A fix that costs UX is not a win.** This program built, measured, and reverted an idle-rAF scheduling fix because it broke bottom-follow. Record such reverts with the precondition that would make the idea viable again; a reverted measured attempt is a result, not a failure.
-- Sweep after the fix per root `AGENTS.md`: the same waste label usually has siblings.
+- Sweep after the fix: the same waste label usually has siblings.
 
 ## 6. When you cannot measure
 
