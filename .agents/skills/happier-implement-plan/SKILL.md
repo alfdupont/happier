@@ -80,7 +80,7 @@ After compaction or resume, reread the plan pivot and mutable execution state on
 
 ## 7. Monitor, integrate, and review at usable boundaries
 
-Follow root **Efficient execution and uncertainty resolution** for notification/wait selection, task-local reuse of operation handles, and resume-before-replace recovery. A pending wait may be continued without new evidence; restarting work or repeating equivalent failed attempts requires a changed prerequisite or a materially different evidence path.
+Prefer a completion notification or an interruptible wait over polling, reuse the existing operation handle, and resume an interrupted operation before replacing it. A pending wait may be continued without new evidence; restarting work or repeating equivalent failed attempts requires a changed prerequisite or a materially different evidence path.
 
 As lanes finish, inspect their diffs and deciding evidence sufficiently for integration, update material state, and dispatch newly ready work. Reuse the same lane for context-local corrections when practical. Steer or reassign only for evidence of stall, wrong scope, missing context, repeated failure without new information, or an actual collision.
 

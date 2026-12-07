@@ -21,7 +21,7 @@ Run the cheap attacks; an attack that is just worry is not an attack. If you can
 
 ## Architecture-impact attack
 
-Apply root **Scope-preserving solution economy** during this attack: preserve the complete feature outcome, challenge unsupported implementation machinery rather than the feature itself, and try folding behavior into the canonical owner before accepting a split-brain or parallel path.
+During this attack, preserve the complete feature outcome, challenge unsupported implementation machinery rather than the feature itself, and try folding behavior into the canonical owner before accepting a split-brain or parallel path.
 
 Run this only when the change establishes or moves an owner, crosses package boundaries, introduces persistence or concurrency, materially changes a public interface, or performs a substantial refactor. Skip it for routine local and mechanical work.
 

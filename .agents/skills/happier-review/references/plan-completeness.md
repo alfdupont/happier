@@ -12,7 +12,7 @@ Do not merge distinct plan activities:
 
 ## Review a draft plan before approval
 
-Apply root **Scope-preserving solution economy** when reviewing a draft: preserve the complete intended feature outcome, challenge unsupported proposed machinery rather than the feature itself, and reject a split-brain or parallel path when the canonical owner can satisfy the need.
+When reviewing a draft, preserve the complete intended feature outcome, challenge unsupported proposed machinery rather than the feature itself, and reject a split-brain or parallel path when the canonical owner can satisfy the need.
 
 Only in pre-approval plan review, re-derive the user-visible problem and desired invariant independently of the draft's chosen mechanism. For every proposed protocol, state machine, table, registry, lease, credential, generation, feature gate, or parallel path, require:
 

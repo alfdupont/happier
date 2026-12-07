@@ -78,7 +78,7 @@ Monitor runs through the discovered action contract: use start-and-wait or `exec
 
 ## Validation doctrine
 
-Use the active root `AGENTS.md` rules ("Risk-weighted execution" and "Testing: contract value, not test volume") plus `.agents/skills/happier-testing`; do not maintain a Claude-only copy or reread the root file when it is already in context.
+Use the root `AGENTS.md` testing rules plus `.agents/skills/happier-testing`; do not maintain a Claude-only copy or reread the root file when it is already in context.
 
 ## Plan execution and recovery
 

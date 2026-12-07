@@ -67,7 +67,7 @@ Run available deterministic inventory, schema, generated-output, formatting, typ
 
 ## 4. Select review scopes
 
-Apply root **Scope-preserving solution economy** in review: preserve the complete authorized feature outcome, challenge unsupported implementation machinery rather than the feature itself, and treat a new split-brain or parallel path as a finding when the canonical owner can satisfy the need.
+In review, preserve the complete authorized feature outcome, challenge unsupported implementation machinery rather than the feature itself, and treat a new split-brain or parallel path as a finding when the canonical owner can satisfy the need.
 
 Always review:
 

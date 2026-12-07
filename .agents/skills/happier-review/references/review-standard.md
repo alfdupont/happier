@@ -110,7 +110,7 @@ Do not use line count, five-line duplication, rule-of-three, one-use abstraction
 
 ## Architecture and maintainability
 
-Apply root **Scope-preserving solution economy** to the changed architecture. Preserve the authorized feature and required outcomes; challenge unsupported machinery, caller knowledge, and competing decision-makers. Prefer reuse, refinement, consolidation, or refactoring at the canonical owner over a split-brain or parallel path.
+For the changed architecture, preserve the authorized feature and required outcomes; challenge unsupported machinery, caller knowledge, and competing decision-makers. Prefer reuse, refinement, consolidation, or refactoring at the canonical owner over a split-brain or parallel path.
 
 Use a complexity ledger for architecture-impacting changes:
 

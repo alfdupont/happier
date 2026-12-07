@@ -51,7 +51,7 @@ Dirty or concurrently edited files are normal and do not establish ownership. In
 
 ## 4. Select the smallest coherent systemic change
 
-Apply root **Scope-preserving solution economy** at implementation time: preserve the complete feature outcome, challenge unsupported machinery rather than the feature itself, and fold behavior into the canonical owner through reuse, refinement, consolidation, or refactoring before adding another path.
+At implementation time, preserve the complete feature outcome, challenge unsupported machinery rather than the feature itself, and fold behavior into the canonical owner through reuse, refinement, consolidation, or refactoring before adding another path.
 
 Prefer, in order, to add nothing when the complete outcome already holds; correct/reuse/refine/consolidate the canonical owner; use the language or platform; use an existing package-owned dependency; or add the smallest clear consumed implementation.
 
