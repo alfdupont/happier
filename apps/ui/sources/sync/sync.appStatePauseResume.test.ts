@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PauseController } from '@/utils/timing/pauseController';
 import type { ServerAccountScope } from './domains/scope/serverAccountScope';
@@ -27,6 +27,13 @@ vi.mock('react-native', async () => {
 
 vi.mock('@/utils/platform/tauri', () => ({
     isTauriDesktop: () => isTauriDesktopState.value,
+}));
+
+// Browser hardware class: phone/tablet browsers pause when hidden, computer browsers stay connected.
+const isWebMobileHostState = vi.hoisted(() => ({ value: true }));
+vi.mock('@/utils/platform/webMobileHeuristics', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('@/utils/platform/webMobileHeuristics')>()),
+    isWebMobileHost: () => isWebMobileHostState.value,
 }));
 
 const apiSocketDisconnect = vi.hoisted(() => vi.fn());
@@ -83,6 +90,7 @@ describe('sync AppState pause/resume', () => {
         invalidateAllServerReachabilitySupervisorsMock.mockClear();
         stopServerReachabilitySupervisorsMock.mockClear();
         isTauriDesktopState.value = false;
+        isWebMobileHostState.value = true;
     });
 
     it('rearms only current-scope durable outbox sessions once without mounting a session route', async () => {
@@ -409,7 +417,7 @@ describe('sync AppState pause/resume', () => {
         }
     });
 
-    it('seeds initial web visibility hidden as backgrounded (pauses immediately on startup)', async () => {
+    it('seeds initial mobile web visibility hidden as backgrounded (pauses immediately on startup)', async () => {
         const globalWithDocument = globalThis as unknown as { document?: unknown };
         const originalDocument = globalWithDocument.document;
         const handlers = new Map<string, Set<() => void>>();
@@ -471,7 +479,7 @@ describe('sync AppState pause/resume', () => {
         }
     });
 
-    it('pauses on web visibility hidden and resumes on visible', async () => {
+    it('pauses mobile web on visibility hidden and resumes on visible', async () => {
         const globalWithDocument = globalThis as unknown as { document?: unknown };
         const originalDocument = globalWithDocument.document;
         const handlers = new Map<string, Set<() => void>>();
@@ -729,5 +737,113 @@ describe('sync AppState pause/resume', () => {
             globalWithDocument.document = originalDocument;
             vi.useRealTimers();
         }
+    });
+
+    describe('computer browser kept connected while hidden', () => {
+        type Listener = (event?: { persisted?: boolean }) => void;
+        const globalWithDocument = globalThis as unknown as { document?: unknown };
+        const originalDocument = globalWithDocument.document;
+        const originalAddEventListener = globalThis.addEventListener;
+        const originalRemoveEventListener = globalThis.removeEventListener;
+
+        function installBrowserLifecycle(initialVisibility: 'visible' | 'hidden') {
+            const documentHandlers = new Map<string, Set<Listener>>();
+            const windowHandlers = new Map<string, Set<Listener>>();
+            const track = (handlers: Map<string, Set<Listener>>) => (event: string, listener: Listener) => {
+                const set = handlers.get(event) ?? new Set<Listener>();
+                set.add(listener);
+                handlers.set(event, set);
+            };
+            const documentStub = {
+                visibilityState: initialVisibility as string,
+                addEventListener: track(documentHandlers),
+                removeEventListener: (event: string, listener: Listener) => documentHandlers.get(event)?.delete(listener),
+                dispatchEvent: (_event: unknown) => {},
+            };
+            globalWithDocument.document = documentStub;
+            globalThis.addEventListener = track(windowHandlers) as typeof globalThis.addEventListener;
+            globalThis.removeEventListener = ((event: string, listener: Listener) => {
+                windowHandlers.get(event)?.delete(listener);
+            }) as typeof globalThis.removeEventListener;
+            return {
+                setVisibility(state: 'visible' | 'hidden') {
+                    documentStub.visibilityState = state;
+                    for (const handler of documentHandlers.get('visibilitychange') ?? []) handler();
+                    for (const handler of appStateHandlers) handler(state === 'visible' ? 'active' : 'background');
+                },
+                dispatchWindow(event: string, payload?: { persisted?: boolean }) {
+                    for (const handler of windowHandlers.get(event) ?? []) handler(payload);
+                },
+            };
+        }
+
+        beforeEach(() => {
+            isWebMobileHostState.value = false;
+        });
+
+        afterEach(() => {
+            globalWithDocument.document = originalDocument;
+            globalThis.addEventListener = originalAddEventListener;
+            globalThis.removeEventListener = originalRemoveEventListener;
+        });
+
+        it('keeps the socket and network open while the tab is hidden and does not tear down on return', async () => {
+            const lifecycle = installBrowserLifecycle('visible');
+            const { sync } = await import('./sync');
+            const { isServerReachabilityNetworkAllowed } = await import('./runtime/connectivity/serverReachabilitySupervisorPool');
+            const pauseController = (sync as unknown as { pauseController: PauseController }).pauseController;
+            const scope = resolveTestSettingsScope();
+            (sync as any).pendingSettingsScope = scope;
+            (sync as any).sessionMaterializedMaxSeqById = { s1: 7 };
+            (sync as any).sessionMaterializedMaxSeqDirty = true;
+
+            lifecycle.setVisibility('hidden');
+
+            // Checkpoints are still persisted in case the browser later discards the hidden tab.
+            expect(loadSessionMaterializedMaxSeqById(scope)).toEqual({ s1: 7 });
+            expect(apiSocketDisconnect).not.toHaveBeenCalled();
+            expect(stopServerReachabilitySupervisorsMock).not.toHaveBeenCalled();
+            expect(isServerReachabilityNetworkAllowed()).toBe(true);
+            expect(pauseController.isPaused()).toBe(false);
+
+            lifecycle.setVisibility('visible');
+
+            expect(apiSocketDisconnect).not.toHaveBeenCalled();
+            expect(pauseController.isPaused()).toBe(false);
+        });
+
+        it('starts connected when the tab opens in the background', async () => {
+            installBrowserLifecycle('hidden');
+            const { sync } = await import('./sync');
+            const { isServerReachabilityNetworkAllowed } = await import('./runtime/connectivity/serverReachabilitySupervisorPool');
+            const pauseController = (sync as unknown as { pauseController: PauseController }).pauseController;
+
+            expect(pauseController.isPaused()).toBe(false);
+            expect(apiSocketDisconnect).not.toHaveBeenCalled();
+            expect(isServerReachabilityNetworkAllowed()).toBe(true);
+        });
+
+        it('still pauses when the browser freezes or caches the page, and resumes afterwards', async () => {
+            const lifecycle = installBrowserLifecycle('visible');
+            const { sync } = await import('./sync');
+            const pauseController = (sync as unknown as { pauseController: PauseController }).pauseController;
+
+            lifecycle.dispatchWindow('freeze');
+            expect(apiSocketDisconnect).toHaveBeenCalledTimes(1);
+            expect(pauseController.isPaused()).toBe(true);
+            lifecycle.dispatchWindow('resume');
+            expect(pauseController.isPaused()).toBe(false);
+
+            lifecycle.dispatchWindow('pagehide');
+            // The unload sequence reports `hidden` after `pagehide`; it must not undo the pause.
+            lifecycle.setVisibility('hidden');
+            expect(apiSocketDisconnect).toHaveBeenCalledTimes(2);
+            expect(pauseController.isPaused()).toBe(true);
+
+            apiSocketConnect.mockClear();
+            lifecycle.dispatchWindow('pageshow', { persisted: true });
+            expect(apiSocketConnect).toHaveBeenCalledTimes(1);
+            expect(pauseController.isPaused()).toBe(false);
+        });
     });
 });

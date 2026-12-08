@@ -101,9 +101,19 @@ export function subscribeToRuntimeActiveChange(
     };
 }
 
+/**
+ * Whether this host is a computer: the desktop app or a desktop browser, not a phone, tablet or
+ * native app. Computer hosts keep sync (socket, HTTP and event processing) connected while hidden or
+ * minimized, so desktop notifications and session state stay current while the person works in
+ * another tab or application. Only a real page freeze, unload or connection loss suspends it.
+ */
+export function isComputerHost(): boolean {
+    return Platform.OS === 'web' && (isTauriDesktop() || !isWebMobileHost());
+}
+
 /** Only an explicitly focused, visible computer window can mute another device's push. */
 export function readComputerUiFocusState(): Readonly<{ computer: boolean; focused: boolean }> {
-    const computer = Platform.OS === 'web' && (isTauriDesktop() || !isWebMobileHost());
+    const computer = isComputerHost();
     return {
         computer,
         focused: computer && readDocument()?.visibilityState === 'visible' && readHostWindowFocus() === true,

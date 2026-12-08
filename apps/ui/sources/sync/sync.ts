@@ -227,6 +227,7 @@ import { initializeTracking, trackLogout } from '@/track';
 import { parseToken } from '@/utils/auth/parseToken';
 import { fireAndForget } from '@/utils/system/fireAndForget';
 import { isTauriDesktop } from '@/utils/platform/tauri';
+import { isComputerHost } from '@/utils/runtime/isRuntimeActive';
 import { RevenueCat } from './domains/purchases';
 import { getActiveServerSnapshot } from './domains/server/serverRuntime';
 import {
@@ -1004,7 +1005,9 @@ class Sync {
       private changesCatchUpQueuedAfterResume = false;
       private pendingOutboxRearmInFlightByScope = new Map<string, Promise<void>>();
       private readonly usesPersistentDesktopSync = isTauriDesktop();
-      private isForeground = this.usesPersistentDesktopSync || AppState.currentState === 'active';
+      // A desktop browser stays connected while its tab is hidden; only freeze/unload suspends it.
+      private readonly keepsBrowserSyncWhileHidden = !this.usesPersistentDesktopSync && isComputerHost();
+      private isForeground = this.usesPersistentDesktopSync || this.keepsBrowserSyncWhileHidden || AppState.currentState === 'active';
       public encryptionCache = new EncryptionCache();
     private sessionsSync: InvalidateSync;
     private fetchSessionsInFlight: { generation: number; promise: Promise<ReadonlySet<string> | undefined> } | null = null;
@@ -1379,6 +1382,11 @@ class Sync {
 
           // Listen for app state changes to pause sync + run a single centralized resume pipeline.
           AppState.addEventListener('change', (nextAppState) => {
+              if (this.keepsBrowserSyncWhileHidden && nextAppState !== 'active') {
+                  // On web this mirrors visibility. The page-lifecycle listeners below own real
+                  // suspension, and a `hidden` that follows `pagehide` must not undo its pause.
+                  return;
+              }
               if (this.usesPersistentDesktopSync && nextAppState !== 'active') {
                   this.clearNativeInactiveCheckpointTimer();
                   this.isForeground = true;
@@ -1462,6 +1470,11 @@ class Sync {
                           }
                       }
                       if (state === 'hidden') {
+                          if (this.keepsBrowserSyncWhileHidden) {
+                              // Stay connected; only persist checkpoints in case the browser discards the tab.
+                              this.flushBackgroundSyncCheckpointsNow();
+                              return;
+                          }
                           pauseForWebBackground('Sync.stopServerReachabilitySupervisors.visibility');
                           return;
                       }

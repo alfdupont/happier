@@ -291,7 +291,9 @@ describe('endpointSupervisorPool', () => {
         }
     });
 
-    it('invalidates supervisors when the document becomes hidden (web)', async () => {
+    it('invalidates supervisors when the document becomes hidden (mobile web)', async () => {
+        // Computer hosts keep probing while hidden; a phone browser backs off.
+        vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)' });
         getCredentialsForServerUrlMock.mockResolvedValue({ token: 'token-1', secret: 'secret' });
         runtimeFetchMock.mockResolvedValue(okResponse());
 
@@ -328,6 +330,7 @@ describe('endpointSupervisorPool', () => {
             await resetEndpointSupervisorPoolForTests();
         } finally {
             globalWithDocument.document = originalDocument;
+            vi.unstubAllGlobals();
         }
     });
 

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 const ioSpy = vi.fn();
 const getCredentialsForServerUrlSpy = vi.fn();
@@ -178,8 +178,11 @@ afterEach(() => {
 });
 
 describe('concurrent session cache supervised sockets', () => {
-    it('does not connect sockets while backgrounded, then connects when active', async () => {
+    it('does not connect sockets while a mobile host is backgrounded, then connects when active', async () => {
         appState.currentState = 'background';
+        // Computer hosts keep sockets connected while hidden; a phone browser waits until active.
+        vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)' });
+        onTestFinished(() => { vi.unstubAllGlobals(); });
         runtimeFetchSpy.mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200, headers: new Headers() }));
 
         const fakeSocket = createSocketStub();

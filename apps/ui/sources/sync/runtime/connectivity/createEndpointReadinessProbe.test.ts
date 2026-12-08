@@ -29,6 +29,7 @@ describe('createEndpointReadinessProbe', () => {
     afterEach(() => {
         runtimeFetchMock.mockReset();
         appState.currentState = 'active';
+        vi.unstubAllGlobals();
         vi.resetModules();
         vi.useRealTimers();
     });
@@ -90,8 +91,9 @@ describe('createEndpointReadinessProbe', () => {
         expect(requestedUrls()).toEqual(['https://server.example.test/v1/auth/ping']);
     });
 
-    it('skips network probes when the app is backgrounded', async () => {
+    it('skips network probes when a mobile app is backgrounded', async () => {
         appState.currentState = 'background';
+        vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)' });
         runtimeFetchMock.mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
 
         const { createEndpointReadinessProbe } = await import('./createEndpointReadinessProbe');
@@ -106,9 +108,33 @@ describe('createEndpointReadinessProbe', () => {
         expect(runtimeFetchMock).toHaveBeenCalledTimes(0);
     });
 
-    it('skips network probes when the runtime tab is hidden (web)', async () => {
+    it('keeps probing from a hidden computer browser tab, whose sync stays connected', async () => {
+        vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' });
+        vi.stubGlobal('document', { visibilityState: 'hidden' });
+        try {
+            runtimeFetchMock.mockResolvedValue(new Response(JSON.stringify({ ok: true }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }));
+
+            const { createEndpointReadinessProbe } = await import('./createEndpointReadinessProbe');
+            const probe = createEndpointReadinessProbe({
+                endpoint: 'https://server.example.test',
+                token: 'token-1',
+                timeoutMs: 50,
+            });
+
+            await expect(probe()).resolves.toEqual({ status: 'ready' });
+            expect(runtimeFetchMock).toHaveBeenCalledTimes(1);
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
+    it('skips network probes when a mobile browser tab is hidden', async () => {
         const globalWithDocument = globalThis as unknown as { document?: unknown };
         const originalDocument = globalWithDocument.document;
+        vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)' });
         try {
             globalWithDocument.document = { visibilityState: 'hidden' };
 
@@ -125,6 +151,7 @@ describe('createEndpointReadinessProbe', () => {
             expect(runtimeFetchMock).toHaveBeenCalledTimes(0);
         } finally {
             globalWithDocument.document = originalDocument;
+            vi.unstubAllGlobals();
         }
     });
 

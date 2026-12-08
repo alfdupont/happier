@@ -1,7 +1,7 @@
 import type { ReadinessProbeResult } from '@happier-dev/connection-supervisor';
 
 import { probeAuthenticatedServerAuthPingEndpoint } from '@/sync/api/capabilities/probeAuthenticatedServerAuthPingEndpoint';
-import { isRuntimeActive } from '@/utils/runtime/isRuntimeActive';
+import { isComputerHost, isRuntimeActive } from '@/utils/runtime/isRuntimeActive';
 import { runtimeFetch } from '@/utils/system/runtimeFetch';
 
 import { buildRetryLaterProbeResultFromResponse } from './retryLaterProbeResult';
@@ -124,7 +124,8 @@ export function createEndpointReadinessProbe(params: Readonly<{
     };
 
     return async () => {
-        if (!isRuntimeActive()) {
+        // A hidden computer host keeps sync connected, so its requests still need readiness.
+        if (!isComputerHost() && !isRuntimeActive()) {
             return {
                 status: 'retry_later',
                 retryAfterMs: backgroundRetryAfterMs,

@@ -126,6 +126,22 @@ describe('computer focus lifecycle', () => {
 
 describe('focused computer facts', () => {
     afterEach(() => { vi.unstubAllGlobals(); });
+    it('classifies the desktop app and desktop browsers as computer hosts, not phones or native', async () => {
+        runtimeState.platformOs = 'web';
+        runtimeState.isTauriDesktop = false;
+        vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' });
+        const { isComputerHost } = await import('./isRuntimeActive');
+        expect(isComputerHost()).toBe(true);
+        vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)' });
+        expect(isComputerHost()).toBe(false);
+        runtimeState.isTauriDesktop = true;
+        expect(isComputerHost()).toBe(true);
+        runtimeState.isTauriDesktop = false;
+        runtimeState.platformOs = 'ios';
+        expect(isComputerHost()).toBe(false);
+        runtimeState.platformOs = 'web';
+    });
+
     it('does not mute phone pushes for a hidden computer window that still has focus', async () => {
         runtimeState.platformOs = 'web';
         runtimeState.isTauriDesktop = false;
